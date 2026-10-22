@@ -3,6 +3,7 @@ const { playLocalSound } = require('../../utils/voiceManager');
 module.exports = {
     name: 'sb',
     description: 'Putar soundboard (list: acumalaka, ahlele, tengkorak, ahaha)',
+    help: 'Pilihan: `acumalaka`, `ahlele`, `tengkorak`, `ahaha`',
     async execute(message, args, client) {
         const { member, channel } = message;
         const voiceChannel = member.voice.channel;

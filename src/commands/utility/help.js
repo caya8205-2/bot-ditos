@@ -1,5 +1,4 @@
-const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } = require('discord.js');
-const { COMMAND_LIST } = require('../../data/constants');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { replyEmbedAndSave } = require('../../utils/helpers');
 
 module.exports = {
@@ -8,12 +7,13 @@ module.exports = {
     async execute(message, args, client) {
         const prefix = "d!";
 
-        const parsed = Object.entries(COMMAND_LIST).map(([raw, desc]) => {
-            const aliases = raw
-                .split(/\/|, ?/)       // "play/p" → ["play","p"]
-                .map(a => a.trim());
-            return { aliases, desc };
-        });
+        const parsed = [...client.commands.values()]
+            .filter(command => command.name !== 'help')
+            .map(command => ({
+                aliases: [command.name, ...(command.aliases || [])],
+                desc: [command.description || 'Tidak ada deskripsi', command.help].filter(Boolean).join('\n'),
+            }))
+            .sort((a, b) => a.aliases[0].localeCompare(b.aliases[0]));
 
         const header =
             `**Ditos Help Menu**\n` +

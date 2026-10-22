@@ -105,10 +105,56 @@ function getCatalogProviders() {
 
     const mainBase = normalizeBaseURL(readEnv('NINER_BASE_URL', '9ROUTER_BASE_URL'));
     if (mainBase && !seen.has(mainBase)) {
+        seen.add(mainBase);
         providers.push({
             baseURL: mainBase,
             apiKey: readEnv('NINER_API_KEY', '9ROUTER_API_KEY'),
             label: 'main-router',
+        });
+    }
+
+    // Provider fallback router (untuk model cadangan chat).
+    if (botConfig) {
+        const { provider } = botConfig.getProviderForSection('fallback_model');
+        if (provider?.base_url) {
+            const baseURL = normalizeBaseURL(provider.base_url);
+            if (!seen.has(baseURL)) {
+                seen.add(baseURL);
+                providers.push({
+                    baseURL,
+                    apiKey: provider.apiKey || botConfig.resolveProviderKey(provider),
+                    label: 'fallback-provider',
+                });
+            }
+        }
+
+        // Daftarkan juga provider lain yang tercatat di config.yaml.
+        const allProviders = botConfig.getProviders();
+        for (const p of allProviders) {
+            if (p?.base_url) {
+                const baseURL = normalizeBaseURL(p.base_url);
+                if (!seen.has(baseURL)) {
+                    seen.add(baseURL);
+                    providers.push({
+                        baseURL,
+                        apiKey: p.apiKey || botConfig.resolveProviderKey(p),
+                        label: p.name || 'configured-provider',
+                    });
+                }
+            }
+        }
+    }
+
+    const fallbackBase = normalizeBaseURL(readEnv(
+        'NINER_FALLBACK_BASE_URL', '9ROUTER_FALLBACK_BASE_URL',
+        'NINER_BASE_URL_2', '9ROUTER_BASE_URL_2'
+    ));
+    if (fallbackBase && !seen.has(fallbackBase)) {
+        seen.add(fallbackBase);
+        providers.push({
+            baseURL: fallbackBase,
+            apiKey: readEnv('NINER_FALLBACK_API_KEY', '9ROUTER_FALLBACK_API_KEY', 'NINER_API_KEY_2', '9ROUTER_API_KEY_2'),
+            label: 'fallback-provider',
         });
     }
 

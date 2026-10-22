@@ -431,6 +431,7 @@ module.exports = {
     name: 'model',
     description: 'Ganti model chat, vision, video, atau fallback tanpa restart',
     aliases: ['models', 'llmmodel'],
+    help: '`set <target> <model> [--save]` ubah model · `info`/`status` lihat model aktif · tanpa argumen buka selector',
     adminOnly: true,
 
     // Dipakai test untuk memastikan batas komponen Discord tidak dilanggar.

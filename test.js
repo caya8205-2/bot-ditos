@@ -622,6 +622,14 @@ async function testAll() {
         assert.strictEqual(tc.stripReasoning('Jawaban bersih'), 'Jawaban bersih');
         assert.strictEqual(tc.stripReasoning('<analysis>terbuka'), '');
 
+        // Model reasoning fallback seperti Nemotron harus mematikan thinking via reasoning_effort: none
+        const nemotronParams = tc.buildThinkingParams('openrouter/nvidia/nemotron-3.5-lightning:free');
+        assert.deepStrictEqual(
+            nemotronParams,
+            { reasoning_effort: 'none' },
+            'nemotron harus memakai reasoning_effort: none'
+        );
+
         // Param benar-benar masuk ke request yang dikirim.
         let captured = null;
         const fakeClient = {

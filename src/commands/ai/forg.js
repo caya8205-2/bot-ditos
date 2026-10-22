@@ -5,6 +5,7 @@ module.exports = {
     name: 'forg',
     description: 'Menghapus Saved Memory, bisa hapus all atau berdasarkan nomor',
     aliases: ['forget'],
+    help: '`d!forg <nomor|all>` hapus memory pribadi · `d!forg global <nomor|all>` (atau `g`) hapus memory global',
     async execute(message, args, client) {
         const memory = state.memoryData;
         const scope = args[0]?.toLowerCase();

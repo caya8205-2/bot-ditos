@@ -5,6 +5,7 @@ module.exports = {
     name: 'autochat',
     description: 'Konfigurasi Auto-Chat',
     aliases: ['ac'],
+    help: '`on`/`off` · `idle on|off` · `status` · `config`',
     async execute(message, args, client) {
         const action = args[0]?.toLowerCase();
         const subAction = args[1]?.toLowerCase();

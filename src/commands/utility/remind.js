@@ -7,6 +7,7 @@ module.exports = {
     name: 'remind',
     description: 'Setel pengingat sederhana (contoh: d!remind 10m minum obat)',
     aliases: ['remi'],
+    help: '`list`/`ls` lihat reminder · `cancel`/`del`/`rm <id>` batalkan reminder',
     async execute(message, args, client, prefix) {
         const userId = message.author.id;
         const action = args[0]?.toLowerCase();

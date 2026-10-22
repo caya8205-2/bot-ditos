@@ -6,6 +6,7 @@ module.exports = {
     name: 'rem',
     description: 'Saved Memory kaya di ChatGPT',
     aliases: ['remember'],
+    help: '`d!rem <teks>` simpan memory pribadi · `d!rem global <teks>` (atau `g`) simpan memory global',
     async execute(message, args, client) {
         const scope = args[0]?.toLowerCase();
         const isGlobal = scope === 'global' || scope === 'g';

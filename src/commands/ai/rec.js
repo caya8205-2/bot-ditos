@@ -4,6 +4,7 @@ module.exports = {
     name: 'rec',
     description: 'Ngecek Saved Memory',
     aliases: ['recall'],
+    help: '`d!rec` lihat memory pribadi · `d!rec global` (atau `g`) lihat memory global',
     async execute(message, args, client) {
         const memory = state.memoryData;
 

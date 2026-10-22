@@ -4,6 +4,7 @@ module.exports = {
     name: 'poll',
     description: 'Buat poll sederhana di channel',
     aliases: ['vote'],
+    help: 'Format: `d!poll <durasi>; <pertanyaan>; <opsi 1>; <opsi 2>...` · durasi s/m/h/d',
     async execute(message, args, client, prefix) {
         const contentWithoutPrefix = message.content.slice(prefix.length).trim();
         const afterCommand = contentWithoutPrefix.replace(/^[^\s]+\s*/, '').trim();

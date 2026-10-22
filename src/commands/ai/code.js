@@ -7,6 +7,7 @@ module.exports = {
     name: 'code',
     description: 'Bantu ngoding',
     aliases: ['dev'],
+    help: 'Subcommand: `ask`, `debug`, `explain`, `refactor`, `review`',
     async execute(message, args, client) {
         const action = args[0]?.toLowerCase();
         const validActions = ['ask', 'debug', 'explain', 'refactor', 'review'];

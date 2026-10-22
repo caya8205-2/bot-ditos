@@ -82,7 +82,22 @@ function buildThinkingParams(modelName, options = {}) {
     if (!disable) return {};
 
     const info = catalog.lookupThinkingInfoSync(modelName);
-    if (!info) return {};          // provider tidak memberi metadata thinking
+    if (!info) {
+        // Fallback untuk model reasoning populer saat katalog belum di-cache:
+        // misal Nemotron di OpenRouter butuh reasoning_effort: 'none' agar
+        // token tidak habis terkuras untuk proses berpikir.
+        const lower = String(modelName || '').toLowerCase();
+        if (lower.includes('nemotron')) {
+            return { reasoning_effort: 'none' };
+        }
+        if (lower.includes('deepseek-r1') || lower.includes('deepseek-reasoner')) {
+            return { thinking: { type: 'disabled' } };
+        }
+        if (lower.includes('qwq')) {
+            return { enable_thinking: false };
+        }
+        return {};
+    }
     if (!info.reasoning) return {}; // model memang tidak berpikir
     if (!info.canDisable) {
         // Katalog menyatakan tidak bisa dimatikan. Mengirim parameter tetap
