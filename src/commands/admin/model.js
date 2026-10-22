@@ -333,13 +333,21 @@ function buildProviderEmbed(target, providers, currentProvider) {
 }
 
 function buildProviderSelect(sessionId, providers, currentProvider) {
-    const options = providers.map((p) =>
-        new StringSelectMenuOptionBuilder()
+    const options = providers.map((p) => {
+        const isCurrent = p.name === currentProvider;
+        const option = new StringSelectMenuOptionBuilder()
             .setLabel(truncate(p.name, 100))
             .setValue(p.name)
-            .setDescription(truncate(p.base_url, 100))
-            .setDefault(p.name === currentProvider)
-    );
+            .setDescription(
+                truncate(`${isCurrent ? 'sedang dipakai · ' : ''}${p.base_url}`, 100)
+            );
+
+        // Jangan pakai setDefault untuk provider aktif. Option yang di-default
+        // tampil seolah sudah dipilih sebelum user menyentuhnya, dan memilih
+        // ulang nilai yang sama tidak memicu interaksi — akibatnya langkah ke
+        // daftar model tidak pernah jalan. Status aktif ditandai di deskripsi.
+        return option;
+    });
 
     return new ActionRowBuilder().addComponents(
         new StringSelectMenuBuilder()

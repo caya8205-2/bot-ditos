@@ -68,6 +68,34 @@ function getNinerFallbackModel() {
     return readEnv('NINER_FALLBACK_MODEL', '9ROUTER_FALLBACK_MODEL') || '';
 }
 
+/**
+ * Provider milik target fallback, diambil dari config.yaml.
+ *
+ * Model fallback bisa berasal dari provider yang berbeda dari chat (misal chat
+ * di 9router-office sementara fallback di 9router-local). Tanpa ini, model
+ * fallback dikirim ke base URL provider chat dan selalu gagal karena model itu
+ * tidak ada di sana.
+ */
+function getNinerFallbackProvider() {
+    try {
+        const botConfig = require('./botConfig');
+        const target = botConfig.getTargetValue('fallback');
+        if (target.provider) {
+            const provider = botConfig.getProviderByName(target.provider);
+            if (provider?.base_url) {
+                return {
+                    baseURL: normalizeBaseURL(provider.base_url),
+                    apiKey: provider.apiKey || NINER_API_KEY,
+                    name: provider.name,
+                };
+            }
+        }
+    } catch {
+        // abaikan, pakai env
+    }
+    return null;
+}
+
 // Provider fallback terpisah (base URL + API key sendiri). Dipakai kalau model
 // cadangan di atas di-set untuk endpoint yang berbeda dari provider utama.
 // Contoh: NINER_BASE_URL_2 / NINER_API_KEY_2.
@@ -93,17 +121,51 @@ function isNinerAvailable() {
 }
 
 /**
+ * Base URL dan API key untuk model fallback.
+ *
+ * Urutan prioritas: provider yang dipilih untuk target fallback di config.yaml,
+ * lalu env khusus fallback, lalu provider utama. Provider target menang karena
+ * itulah yang dipilih user lewat d!model, dan model yang dipilih belum tentu
+ * ada di provider chat.
+ */
+function resolveFallbackProvider() {
+    const fromTarget = getNinerFallbackProvider();
+    if (fromTarget?.baseURL) {
+        return { ...fromTarget, isDedicated: true, source: 'target' };
+    }
+
+    if (NINER_FALLBACK_BASE_URL) {
+        return {
+            baseURL: NINER_FALLBACK_BASE_URL,
+            apiKey: NINER_FALLBACK_API_KEY,
+            name: 'env-fallback',
+            isDedicated: true,
+            source: 'env',
+        };
+    }
+
+    const primary = getNinerProvider();
+    return {
+        baseURL: primary.baseURL,
+        apiKey: primary.apiKey,
+        name: primary.name,
+        isDedicated: false,
+        source: 'primary',
+    };
+}
+
+/**
  * Provider fallback punya base URL sendiri dan berbeda dari provider utama.
  */
 function isFallbackProviderDistinct() {
-    return Boolean(NINER_FALLBACK_BASE_URL) &&
-        NINER_FALLBACK_BASE_URL !== getNinerProvider().baseURL;
+    const fallback = resolveFallbackProvider();
+    if (!fallback.baseURL) return false;
+    return fallback.baseURL !== getNinerProvider().baseURL;
 }
 
 function isFallbackProviderAvailable() {
     if (!getNinerFallbackModel()) return false;
-    if (!NINER_FALLBACK_BASE_URL) return false;
-    return isFallbackProviderDistinct();
+    return Boolean(resolveFallbackProvider().baseURL);
 }
 
 function buildClient(apiKey, baseURL) {
@@ -131,16 +193,28 @@ function getNinerClient() {
     return ninerClient;
 }
 
+/**
+ * Client untuk model fallback, memakai provider target fallback.
+ *
+ * Di-cache per base URL + key, jadi mengganti provider fallback saat runtime
+ * langsung memakai client baru.
+ */
+let ninerFallbackClientKey = null;
+
 function getNinerFallbackClient() {
     if (!isFallbackProviderAvailable()) {
         throw new Error(
-            'Provider fallback belum dikonfigurasi (butuh NINER_FALLBACK_MODEL, ' +
-            'NINER_FALLBACK_BASE_URL atau NINER_BASE_URL_2, dan berbeda dari provider utama).'
+            'Provider fallback belum dikonfigurasi. Set provider untuk target ' +
+            '`fallback` lewat d!model, atau isi NINER_FALLBACK_BASE_URL.'
         );
     }
 
-    if (!ninerFallbackClient) {
-        ninerFallbackClient = buildClient(NINER_FALLBACK_API_KEY, NINER_FALLBACK_BASE_URL);
+    const fallback = resolveFallbackProvider();
+    const cacheKey = `${fallback.baseURL}|${fallback.apiKey || ''}`;
+
+    if (!ninerFallbackClient || ninerFallbackClientKey !== cacheKey) {
+        ninerFallbackClient = buildClient(fallback.apiKey, fallback.baseURL);
+        ninerFallbackClientKey = cacheKey;
     }
 
     return ninerFallbackClient;
@@ -162,7 +236,8 @@ async function callNinerFallbackProvider(requestFn) {
         return await requestFn(getNinerFallbackClient());
     } catch (error) {
         const reason = error?.error?.message || error?.message || 'Unknown error';
-        throw new Error(`Provider fallback gagal di ${NINER_FALLBACK_BASE_URL}: ${reason}`, {
+        const fallback = resolveFallbackProvider();
+        throw new Error(`Provider fallback gagal di ${fallback.baseURL}: ${reason}`, {
             cause: error,
         });
     }
@@ -174,6 +249,8 @@ module.exports = {
     getNinerModel,
     getNinerProvider,
     getNinerFallbackModel,
+    getNinerFallbackProvider,
+    resolveFallbackProvider,
     NINER_FALLBACK_BASE_URL,
     NINER_FALLBACK_API_KEY,
     NINER_TIMEOUT_MS,

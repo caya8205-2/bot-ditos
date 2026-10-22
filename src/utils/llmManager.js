@@ -8,6 +8,7 @@ const {
     GROQ_KEYS,
     callGroqWithFallback,
 } = require('./groqManager');
+const niner = require('./ninerManager');
 const {
     NINER_BASE_URL,
     getNinerModel,
@@ -19,7 +20,7 @@ const {
     isFallbackProviderAvailable,
     callNiner,
     callNinerFallbackProvider,
-} = require('./ninerManager');
+} = niner;
 const { isVisionSupported, isVideoSupported } = require('./visionHelper');
 
 const botConfig = require('./botConfig');
@@ -69,8 +70,12 @@ function getRouterModelChain() {
 }
 
 /**
- * Chain lengkap dengan provider masing-masing. Provider fallback memakai
- * base URL dan API key sendiri kalau dikonfigurasi berbeda dari utama.
+ * Chain lengkap dengan provider masing-masing.
+ *
+ * Base URL tiap entri diambil dari provider yang benar-benar dipilih untuk model
+ * itu. Model fallback bisa berada di provider berbeda dari chat, jadi memakai
+ * base URL provider utama akan mengirim model ke endpoint yang tidak punya model
+ * tersebut.
  */
 function getRouterProviderChain() {
     const primaryModel = getNinerModel();
@@ -82,15 +87,14 @@ function getRouterProviderChain() {
         isFallbackProvider: false,
     }];
 
-    if (getNinerFallbackModel() && getNinerFallbackModel() !== primaryModel) {
-        const useDedicatedProvider = isFallbackProviderAvailable();
+    const fallbackModel = getNinerFallbackModel();
+    if (fallbackModel && fallbackModel !== primaryModel) {
+        const fallbackProvider = niner.resolveFallbackProvider();
         chain.push({
-            model: getNinerFallbackModel(),
-            provider: useDedicatedProvider ? 'niner-fallback' : 'niner-primary',
-            // Tanpa provider khusus, model fallback ikut provider utama yang
-            // sedang aktif (bisa berasal dari config.yaml, bukan hanya env).
-            baseURL: useDedicatedProvider ? NINER_FALLBACK_BASE_URL : primaryProvider.baseURL,
-            isFallbackProvider: useDedicatedProvider,
+            model: fallbackModel,
+            provider: fallbackProvider.name || 'niner-fallback',
+            baseURL: fallbackProvider.baseURL,
+            isFallbackProvider: Boolean(fallbackProvider.isDedicated),
         });
     }
 

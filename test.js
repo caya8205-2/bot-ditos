@@ -124,34 +124,80 @@ async function testAll() {
         console.log(' -> PASS: router fallback model used before Groq');
     }
 
-    console.log('\n[TEST] Checking fallback provider routing (separate base URL)...');
+    console.log('\n[TEST] Checking fallback provider routing (per-target provider)...');
     {
         const nm = require('./src/utils/ninerManager');
+        const bc = require('./src/utils/botConfig');
         const providerChain = llm.getRouterProviderChain();
         assert(providerChain.length >= 1, 'Provider chain must not be empty');
         assert.strictEqual(providerChain[0].provider, 'niner-primary', 'First entry must use the primary provider');
         assert(providerChain[0].baseURL, 'Entry pertama harus punya base URL');
+
+        // Base URL tiap entri harus milik provider model itu sendiri. Model
+        // fallback bisa berada di provider berbeda dari chat, dan dulu entri
+        // fallback selalu memakai base URL provider chat sehingga modelnya tidak
+        // pernah ditemukan.
+        const fallbackModel = bc.getTargetValue('fallback').model;
+        if (fallbackModel && fallbackModel !== providerChain[0].model) {
+            const fallbackEntry = providerChain.find((e) => e.model === fallbackModel);
+            assert(fallbackEntry, 'Entri fallback harus ada di chain');
+
+            const fallbackProviderName = bc.getTargetValue('fallback').provider;
+            const fallbackProvider = bc.getProviderByName(fallbackProviderName);
+            if (fallbackProvider) {
+                const expected = fallbackProvider.base_url.replace(/\/+$/, '');
+                assert.strictEqual(
+                    fallbackEntry.baseURL,
+                    expected,
+                    `Fallback harus memakai provider target fallback (${fallbackProviderName})`
+                );
+            }
+
+            // Skenario bug: chat dipindah ke provider lain, fallback tidak boleh
+            // ikut terbawa ke provider chat.
+            const chatValue = bc.getTargetValue('chat');
+            const otherProvider = bc.getProviders()
+                .find((p) => p.name !== chatValue.provider && p.name !== fallbackProviderName);
+            if (otherProvider) {
+                bc.setTargetModel('chat', chatValue.model, otherProvider.name, false);
+                const shifted = llm.getRouterProviderChain()
+                    .find((e) => e.model === fallbackModel);
+                assert.notStrictEqual(
+                    shifted.baseURL,
+                    otherProvider.base_url.replace(/\/+$/, ''),
+                    'Fallback tidak boleh ikut pindah ke provider chat'
+                );
+                if (fallbackProvider) {
+                    assert.strictEqual(
+                        shifted.baseURL,
+                        fallbackProvider.base_url.replace(/\/+$/, ''),
+                        'Fallback harus tetap di provider target fallback'
+                    );
+                }
+                bc.setTargetModel('chat', chatValue.model, chatValue.provider, false);
+            }
+        }
 
         const hasDedicatedProvider = nm.isFallbackProviderAvailable();
 
         if (hasDedicatedProvider) {
             const fallbackEntry = providerChain.find((e) => e.isFallbackProvider);
             assert(fallbackEntry, 'Fallback provider entry must exist when configured');
-            assert.strictEqual(fallbackEntry.baseURL, nm.NINER_FALLBACK_BASE_URL, 'Fallback entry must use its own base URL');
-            assert.notStrictEqual(fallbackEntry.baseURL, providerChain[0].baseURL, 'Fallback base URL must differ from primary');
-        } else {
-            // Tanpa provider khusus, model fallback tetap memakai base URL
-            // provider utama. Dulu di sini base URL-nya kosong karena memakai
-            // konstanta env yang tidak lagi terisi.
-            const fallbackEntry = providerChain.find((e) => !e.isFallbackProvider && e.model !== providerChain[0].model);
-            if (fallbackEntry) {
-                assert.strictEqual(
-                    fallbackEntry.baseURL,
-                    providerChain[0].baseURL,
-                    'Fallback model tanpa provider khusus harus memakai base URL utama'
-                );
-            }
-            console.log(' -> (provider fallback terpisah tidak dikonfigurasi, dilewati)');
+            assert(fallbackEntry.baseURL, 'Fallback entry harus punya base URL');
+
+            // Base URL-nya berasal dari provider target fallback (config.yaml)
+            // atau env khusus fallback, bukan dari konstanta yang mungkin kosong.
+            const resolved = nm.resolveFallbackProvider();
+            assert.strictEqual(fallbackEntry.baseURL, resolved.baseURL,
+                'Fallback entry harus memakai base URL hasil resolusi provider');
+        } else if (providerChain.length > 1) {
+            // Tanpa provider khusus, model fallback memakai provider utama.
+            const fallbackEntry = providerChain[1];
+            assert.strictEqual(
+                fallbackEntry.baseURL,
+                providerChain[0].baseURL,
+                'Fallback tanpa provider khusus harus memakai base URL utama'
+            );
         }
 
         // Request harus diarahkan ke caller provider yang benar, bukan satu caller.
@@ -445,6 +491,18 @@ async function testAll() {
                 `tombol ${needed} harus ada di layar model`);
         }
 
+        // Dropdown provider tidak boleh punya option ter-default. Option yang
+        // di-default tampil seolah sudah dipilih, dan memilih ulang nilai yang
+        // sama tidak memicu interaksi sehingga langkah ke model tidak jalan.
+        const providers = bc.getProviders();
+        const providerRow = cmd.internals.buildProviderSelect('uji', providers, providers[1].name)
+            .toJSON();
+        const defaults = (providerRow.components?.[0]?.options || []).filter((o) => o.default);
+        assert.strictEqual(defaults.length, 0,
+            `tidak boleh ada provider ter-default, dapat ${defaults.length}`);
+        assert.strictEqual(providerRow.components[0].options.length, providers.length,
+            'semua provider harus muncul sebagai pilihan');
+
         console.log(' -> PASS: alur target -> provider -> model benar');
     }
 
@@ -516,9 +574,19 @@ async function testAll() {
                 'model dari provider terblokir tidak boleh video-capable');
             assert.strictEqual(await vh.isVideoSupportedAsync(chatModel), false,
                 'versi async juga harus menolak');
-            // Vision gambar tidak boleh ikut terblokir.
-            assert.strictEqual(vh.isVisionSupported(chatModel), true,
-                'vision gambar harus tetap aktif');
+
+            // Blokir hanya untuk video. Vision gambar harus mengikuti katalog
+            // apa adanya: model yang katalognya menyatakan vision tetap vision,
+            // dan model teks murni tetap bukan vision. Yang tidak boleh terjadi
+            // adalah blokir video ikut mematikan vision.
+            const caps = await cat.lookupModelCapabilities(chatModel);
+            if (caps) {
+                assert.strictEqual(
+                    vh.isVisionSupported(chatModel),
+                    caps.vision,
+                    'vision gambar harus sama dengan katalog, tidak terpengaruh blokir video'
+                );
+            }
         }
 
         console.log(' -> PASS: video diblokir di provider, gambar tetap jalan');

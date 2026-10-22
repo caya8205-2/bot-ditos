@@ -1,6 +1,6 @@
 model:
-  default: openrouter/nvidia/nemotron-3.5-super-vl:free
-  provider: 9router-local
+  default: rap/rap/deepseek-v4.1-flash
+  provider: 9router-office
 providers:
   - name: 9router-local
     base_url: http://127.0.0.1:20128/v1
