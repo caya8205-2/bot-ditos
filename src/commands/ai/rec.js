@@ -46,16 +46,45 @@ module.exports = {
             .map((n, idx) => {
                 const date = new Date(n.updatedAt).toLocaleString('id-ID');
                 return `**${idx + 1}.** ${n.note} (update: ${date})`;
-            })
-            .join('\n');
+            });
 
-        if (isGlobal) {
-            return message.reply(
-                `Global memory yang gwe inget (berlaku buat semua user):\n${lines}`
-            );
+        const header = isGlobal
+            ? 'Global memory yang gwe inget (berlaku buat semua user):\n'
+            : `Yang gwe inget tentang lu (${message.author.tag}):\n`;
+
+        const fullText = header + lines.join('\n');
+        if (fullText.length <= 1950) {
+            return message.reply(fullText);
         }
 
-        return message.reply(
-            `Yang gwe inget tentang lu (${message.author.tag}):\n${lines}`);
+        // Kalau lebih dari batas 2000 karakter Discord, kirim bertahap per-chunk
+        const chunks = [];
+        let current = header;
+
+        for (const line of lines) {
+            if ((current + '\n' + line).length > 1900) {
+                if (current) chunks.push(current);
+                current = line;
+            } else {
+                current += (current === header ? '' : '\n') + line;
+            }
+        }
+        if (current) chunks.push(current);
+
+        const safeChunks = [];
+        for (const c of chunks) {
+            if (c.length > 1950) {
+                const sub = c.match(/[\s\S]{1,1900}/g) || [c];
+                safeChunks.push(...sub);
+            } else {
+                safeChunks.push(c);
+            }
+        }
+
+        await message.reply(safeChunks[0]);
+        for (let i = 1; i < safeChunks.length; i++) {
+            await message.channel.send(safeChunks[i]);
+        }
+        return;
     },
 };
