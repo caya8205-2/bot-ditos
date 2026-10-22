@@ -402,6 +402,32 @@ async function testAll() {
         assert.strictEqual(bc.getTargetValue('vision').model, before.vision,
             'Target vision harus kembali seperti semula');
         console.log(' -> PASS: selector 4 target, TTL, dan isolasi target benar');
+
+        // Alur selector harus tiga langkah: target -> provider -> model.
+        // Melewati langkah provider membuat daftar model tidak sesuai, karena
+        // tiap provider punya katalog sendiri.
+        const fsMod = require('fs');
+        const srcModel = fsMod.readFileSync('src/commands/admin/model.js', 'utf8');
+
+        assert(/async function showProviders/.test(srcModel),
+            'harus ada langkah pemilihan provider');
+        assert(/model_provider:/.test(srcModel),
+            'select menu provider harus ada');
+        assert(/kind === 'model_provider'/.test(srcModel),
+            'handler model_provider harus ada');
+
+        // Target tidak boleh langsung menuju daftar model.
+        const targetHandler = srcModel.split("kind === 'model_target'")[1]?.split("kind === 'model_provider'")[0] || '';
+        assert(/showProviders/.test(targetHandler),
+            'pilih target harus membuka pemilihan provider dulu');
+        assert(!/showModels/.test(targetHandler),
+            'pilih target tidak boleh langsung ke daftar model');
+
+        // Ada jalan kembali ke provider dari daftar model.
+        assert(/model_providerback/.test(srcModel),
+            'harus bisa kembali ke pemilihan provider');
+
+        console.log(' -> PASS: alur target -> provider -> model benar');
     }
 
     console.log('\n[TEST] Checking video token accounting and refusal handling...');

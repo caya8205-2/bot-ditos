@@ -209,6 +209,10 @@ function buildNavRow(sessionId, page, totalPages) {
             .setStyle(ButtonStyle.Secondary)
             .setDisabled(page >= totalPages - 1),
         new ButtonBuilder()
+            .setCustomId(`model_providerback:${sessionId}`)
+            .setLabel('↩ Ganti provider')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
             .setCustomId(`model_back:${sessionId}`)
             .setLabel('↩ Ganti target')
             .setStyle(ButtonStyle.Secondary),
@@ -235,8 +239,10 @@ async function showModels(ctx, sessionId, targetKey, isInteraction = false, opts
     if (!target) return;
 
     const value = botConfig.getTargetValue(targetKey);
-    // Pakai provider target kalau ada, kalau tidak provider chat sebagai acuan.
-    const providerName = value.provider || botConfig.getActiveProviderName();
+    // Provider yang dipilih di langkah sebelumnya. Kalau tidak ada (mis. halaman
+    // dipanggil ulang), pakai provider target atau provider chat sebagai acuan.
+    const providerName = opts.providerName || session.providerName || value.provider
+        || botConfig.getActiveProviderName();
     const provider = botConfig.getProviderByName(providerName);
 
     if (!provider) {
@@ -288,6 +294,98 @@ async function showModels(ctx, sessionId, targetKey, isInteraction = false, opts
     const components = [
         buildModelSelect(sessionId, page, models, session.activeModel),
         buildNavRow(sessionId, page, totalPages),
+    ];
+
+    return isInteraction
+        ? ctx.editReply({ embeds: [embed], components })
+        : ctx.reply({ embeds: [embed], components });
+}
+
+/**
+ * Embed untuk langkah pemilihan provider, di antara target dan model.
+ */
+function buildProviderEmbed(target, providers, currentProvider) {
+    const lines = providers.map((p) => {
+        const mark = p.name === currentProvider ? ' ← sekarang' : '';
+        return `• **${p.name}**${mark}\n  \`${p.base_url}\``;
+    });
+
+    return new EmbedBuilder()
+        .setTitle(`⚙ ${target.label} → Pilih provider`)
+        .setDescription(
+            `Model diambil dari katalog provider, jadi provider dipilih dulu.\n\n` +
+            lines.join('\n')
+        )
+        .setFooter({ text: 'Setelah provider dipilih, daftar modelnya muncul' })
+        .setColor(0x5865f2);
+}
+
+function buildProviderSelect(sessionId, providers, currentProvider) {
+    const options = providers.map((p) =>
+        new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(p.name, 100))
+            .setValue(p.name)
+            .setDescription(truncate(p.base_url, 100))
+            .setDefault(p.name === currentProvider)
+    );
+
+    return new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+            .setCustomId(`model_provider:${sessionId}`)
+            .setPlaceholder('Pilih provider...')
+            .addOptions(options)
+    );
+}
+
+/**
+ * Langkah pemilihan provider untuk sebuah target.
+ *
+ * Provider menentukan model apa saja yang tersedia, jadi tidak boleh dilewati:
+ * daftar model hanya bermakna untuk satu provider tertentu.
+ */
+async function showProviders(ctx, sessionId, targetKey, isInteraction = false) {
+    const session = sessions.get(sessionId);
+    if (!session) return;
+
+    const target = botConfig.getModelTarget(targetKey);
+    if (!target) return;
+
+    const providers = botConfig.getProviders();
+    if (!providers.length) {
+        const embed = new EmbedBuilder()
+            .setTitle('⚙ Model Configuration')
+            .setDescription('❌ Belum ada provider di `config.yaml`. Tambahkan dulu daftar provider.')
+            .setColor(0xed4245);
+        return isInteraction
+            ? ctx.editReply({ embeds: [embed], components: [] })
+            : ctx.reply({ embeds: [embed] });
+    }
+
+    const value = botConfig.getTargetValue(targetKey);
+    const currentProvider = value.provider || botConfig.getActiveProviderName();
+
+    session.targetKey = targetKey;
+    session.providerName = null;
+    session.models = [];
+    session.page = 0;
+
+    const embed = buildProviderEmbed(target, providers, currentProvider);
+
+    // Provider saat ini ditandai, tapi tetap bisa memilih yang lain. Tombol
+    // kembali mengarah ke menu target, bukan ke daftar model, karena belum ada
+    // model yang dipilih.
+    const components = [
+        buildProviderSelect(sessionId, providers, currentProvider),
+        new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`model_back:${sessionId}`)
+                .setLabel('↩ Ganti target')
+                .setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder()
+                .setCustomId(`model_cancel:${sessionId}`)
+                .setLabel('Batal')
+                .setStyle(ButtonStyle.Danger)
+        ),
     ];
 
     return isInteraction
@@ -405,8 +503,28 @@ module.exports = {
             if (!targetKey) return true;
 
             session.page = 0;
+            session.providerName = null;
             await interaction.deferUpdate();
-            await showModels(interaction, sessionId, targetKey, true);
+            // Provider dulu: daftar model hanya bermakna untuk satu provider.
+            await showProviders(interaction, sessionId, targetKey, true);
+            return true;
+        }
+
+        if (kind === 'model_provider' && interaction.isStringSelectMenu()) {
+            const providerName = interaction.values?.[0];
+            if (!providerName) return true;
+
+            session.page = 0;
+            session.providerName = providerName;
+            await interaction.deferUpdate();
+            await showModels(interaction, sessionId, session.targetKey, true, { providerName });
+            return true;
+        }
+
+        if (kind === 'model_providerback' && interaction.isButton()) {
+            session.page = 0;
+            await interaction.deferUpdate();
+            await showProviders(interaction, sessionId, session.targetKey, true);
             return true;
         }
 
