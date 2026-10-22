@@ -1,5 +1,5 @@
 model:
-  default: oc/glm-5.3-flash-free
+  default: openrouter/nvidia/nemotron-3.5-super-vl:free
   provider: 9router-local
 providers:
   - name: 9router-local
