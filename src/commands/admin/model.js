@@ -196,8 +196,15 @@ function buildModelSelect(sessionId, page, models, activeModel) {
     );
 }
 
-function buildNavRow(sessionId, page, totalPages) {
-    return new ActionRowBuilder().addComponents(
+/**
+ * Baris tombol navigasi dan aksi.
+ *
+ * Discord membatasi 5 komponen per ActionRow, jadi navigasi halaman dipisah
+ * dari tombol aksi. Menggabungkan keenamnya dalam satu baris membuat seluruh
+ * pesan ditolak dengan "Must be between 1 and 5 in length".
+ */
+function buildNavRows(sessionId, page, totalPages) {
+    const pagination = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId(`model_page:${sessionId}:${page - 1}`)
             .setLabel('◀')
@@ -207,7 +214,10 @@ function buildNavRow(sessionId, page, totalPages) {
             .setCustomId(`model_page:${sessionId}:${page + 1}`)
             .setLabel('▶')
             .setStyle(ButtonStyle.Secondary)
-            .setDisabled(page >= totalPages - 1),
+            .setDisabled(page >= totalPages - 1)
+    );
+
+    const actions = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId(`model_providerback:${sessionId}`)
             .setLabel('↩ Ganti provider')
@@ -225,6 +235,8 @@ function buildNavRow(sessionId, page, totalPages) {
             .setLabel('Batal')
             .setStyle(ButtonStyle.Danger)
     );
+
+    return [pagination, actions];
 }
 
 /**
@@ -293,7 +305,7 @@ async function showModels(ctx, sessionId, targetKey, isInteraction = false, opts
 
     const components = [
         buildModelSelect(sessionId, page, models, session.activeModel),
-        buildNavRow(sessionId, page, totalPages),
+        ...buildNavRows(sessionId, page, totalPages),
     ];
 
     return isInteraction
@@ -412,6 +424,15 @@ module.exports = {
     description: 'Ganti model chat, vision, video, atau fallback tanpa restart',
     aliases: ['models', 'llmmodel'],
     adminOnly: true,
+
+    // Dipakai test untuk memastikan batas komponen Discord tidak dilanggar.
+    internals: {
+        buildNavRows,
+        buildProviderSelect,
+        buildProviderEmbed,
+        buildModelSelect,
+        SESSION_TTL_MS,
+    },
 
     async execute(message, args) {
         // Ganti model memengaruhi semua orang di server, jadi dibatasi.

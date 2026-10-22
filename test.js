@@ -427,6 +427,24 @@ async function testAll() {
         assert(/model_providerback/.test(srcModel),
             'harus bisa kembali ke pemilihan provider');
 
+        // Discord menolak pesan dengan lebih dari 5 komponen per baris, dan
+        // error itu baru muncul saat dikirim ke Discord, bukan saat dibangun.
+        // Jadi batasnya diuji langsung pada komponen yang dihasilkan.
+        const navRows = cmd.internals.buildNavRows('uji', 1, 5)
+            .map((r) => (r.toJSON ? r.toJSON() : r));
+        assert(navRows.length <= 5, `ActionRow maksimal 5, dapat ${navRows.length}`);
+        for (const row of navRows) {
+            const count = row.components?.length ?? 0;
+            assert(count >= 1 && count <= 5,
+                `tiap ActionRow harus berisi 1-5 komponen, dapat ${count}`);
+        }
+
+        const allIds = navRows.flatMap((r) => (r.components || []).map((c) => c.custom_id));
+        for (const needed of ['model_page', 'model_providerback', 'model_back', 'model_save', 'model_cancel']) {
+            assert(allIds.some((id) => id.startsWith(needed)),
+                `tombol ${needed} harus ada di layar model`);
+        }
+
         console.log(' -> PASS: alur target -> provider -> model benar');
     }
 
