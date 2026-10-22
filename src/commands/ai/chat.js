@@ -16,7 +16,7 @@ const {
     resolveReferencedMessage,
 } = require('../../utils/messageContext');
 const { OWNER_ID } = require('../../config');
-const { stripReasoning } = require('../../utils/thinkingControl');
+const { stripReasoning, isThinkingUnavoidable } = require('../../utils/thinkingControl');
 
 /**
  * Ulangi permintaan dengan grid frame video, dipakai ketika model menolak
@@ -67,7 +67,7 @@ async function retryWithFrameGrid(message, videoCandidates, baseText) {
                     },
                 ], { label: 'chat-video-retry' }),
                 temperature: 0.7,
-                max_tokens: 1200,
+                max_tokens: gridParts.length ? 3000 : 1200,
             });
         });
 
@@ -416,9 +416,13 @@ module.exports = {
                         }
                     ], { label: 'chat' }),
                     temperature: 0.7,
-                    max_tokens: 1200,
+                    max_tokens: (mediaParts.length > 0 || isThinkingUnavoidable(boundModel)) ? 3000 : 1200,
                 });
             });
+
+            if (completion.choices?.[0]?.finish_reason === 'length') {
+                console.warn('[Chat] Respons terpotong karena mencapai batas max_tokens (finish_reason: length)');
+            }
 
             const rawReply = stripReasoning(completion.choices?.[0]?.message?.content);
 

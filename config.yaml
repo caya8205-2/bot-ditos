@@ -1,6 +1,6 @@
 model:
-  default: rap/rap/deepseek-v4.1-flash
-  provider: 9router-office
+  default: z-ai/glm-5.3-flash
+  provider: zenmux
 providers:
   - name: 9router-local
     base_url: http://127.0.0.1:20128/v1
@@ -16,7 +16,7 @@ providers:
     key_env: GROQ_API_KEY, GROQ_API_KEY_BACKUP, GROQ_API_KEY_BACKUP_1, GROQ_API_KEY_BACKUP_2
 fallback_model:
   provider: 9router-local
-  model: openrouter/nvidia/nemotron-3.5-lightning:free
+  model: openrouter/minimax/minimax-m3.1-flash:free
 
 # ── Provider cadangan terakhir (Groq) ───────────────────────────────────────
 groq:

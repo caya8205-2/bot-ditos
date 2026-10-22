@@ -630,6 +630,19 @@ async function testAll() {
             'nemotron harus memakai reasoning_effort: none'
         );
 
+        // Model yang wajib reasoning seperti GLM-5 harus dibatasi dengan reasoning_effort: low
+        const glmParams = tc.buildThinkingParams('z-ai/glm-5.3-flash');
+        assert.deepStrictEqual(
+            glmParams,
+            { reasoning_effort: 'low' },
+            'GLM harus dibatasi dengan reasoning_effort: low'
+        );
+        assert.strictEqual(
+            tc.isThinkingUnavoidable('z-ai/glm-5.3-flash'),
+            true,
+            'GLM harus ditandai sebagai thinking unavoidable'
+        );
+
         // Param benar-benar masuk ke request yang dikirim.
         let captured = null;
         const fakeClient = {

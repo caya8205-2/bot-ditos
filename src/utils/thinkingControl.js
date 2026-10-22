@@ -96,12 +96,19 @@ function buildThinkingParams(modelName, options = {}) {
         if (lower.includes('qwq')) {
             return { enable_thinking: false };
         }
+        if (lower.includes('glm-5') || lower.includes('glm')) {
+            return { reasoning_effort: 'low' };
+        }
         return {};
     }
     if (!info.reasoning) return {}; // model memang tidak berpikir
     if (!info.canDisable) {
-        // Katalog menyatakan tidak bisa dimatikan. Mengirim parameter tetap
-        // akan ditolak provider, jadi lebih baik tidak mengirim apa pun.
+        // Kalau tidak bisa dimatikan sepenuhnya (misal GLM di ZenMux yang selalu berpikir),
+        // gunakan level 'low' agar token reasoning tidak memakan habis kuota output.
+        const lower = String(modelName || '').toLowerCase();
+        if (info.effortSupported || lower.includes('glm')) {
+            return { reasoning_effort: 'low' };
+        }
         return {};
     }
 
@@ -140,8 +147,13 @@ function stripReasoning(text) {
  * terpakai) meski hasilnya tidak ditampilkan.
  */
 function isThinkingUnavoidable(modelName) {
+    if (!modelName) return false;
     const info = catalog.lookupThinkingInfoSync(modelName);
-    if (!info || !info.reasoning) return false;
+    if (!info) {
+        const lower = String(modelName || '').toLowerCase();
+        return lower.includes('glm-5') || lower.includes('minimax');
+    }
+    if (!info.reasoning) return false;
     return !info.canDisable;
 }
 
