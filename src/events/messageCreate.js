@@ -94,6 +94,38 @@ module.exports = {
 
         if (message.author.bot && !isAllowedBot) return;
 
+        // Jika bot di-tag (@Bot Ditos) atau ada user yang me-reply pesan Bot Ditos:
+        // jalankan langsung sebagai perintah chat (d!c) tanpa menunggu prefix d!
+        let isDirectReplyToBot = false;
+        if (message.reference?.messageId) {
+            try {
+                const referencedMsg = await resolveReferencedMessage(message);
+                if (referencedMsg?.author?.id === client.user.id) {
+                    isDirectReplyToBot = true;
+                }
+            } catch (_) {}
+        }
+
+        const isDirectMention = Boolean(message.mentions?.has?.(client.user.id));
+
+        if (!cleanContent.toLowerCase().startsWith('d!') && (isDirectMention || isDirectReplyToBot)) {
+            const chatCommand = client.commands.get('chat');
+            if (chatCommand) {
+                try {
+                    // Bersihkan mention bot dari isi prompt agar tidak mengotori pertanyaan
+                    const promptText = cleanContent
+                        .replace(new RegExp(`<@!?${client.user.id}>`, 'g'), '')
+                        .trim();
+                    const args = promptText ? promptText.split(/ +/).filter(Boolean) : [];
+                    await chatCommand.execute(message, args, client, prefix);
+                } catch (error) {
+                    console.error(error);
+                    reportErrorToDiscord(client, error);
+                }
+                return;
+            }
+        }
+
         const prefix = getPrefix(message.guild.id);
         if (cleanContent.toLowerCase().startsWith(prefix)) {
             const args = cleanContent.slice(prefix.length).trim().split(/ +/);

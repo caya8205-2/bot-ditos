@@ -109,9 +109,11 @@ function shouldBotReply(message, textContent) {
     }
 
     const content = (textContent || message.content || '').toLowerCase();
+    const hasMention = Boolean(message.mentions?.has?.(message.client.user.id));
+    if (hasMention) return false;
+
     const matchedTriggers = AUTO_CHAT_CONFIG.triggerKeywords.filter(kw => content.includes(kw.toLowerCase()));
     const hasTrigger = matchedTriggers.length > 0;
-    const hasMention = Boolean(message.mentions?.has?.(message.client.user.id));
 
     const activity = botActivityTracker.get(channelId) || { messageCount: 0 };
 
@@ -152,7 +154,7 @@ function shouldBotReply(message, textContent) {
         ...recentMessages.map((m) => m.content),
         content,
     ]);
-    if (tone.tone === 'serious' && !hasMention) {
+    if (tone.tone === 'serious') {
         chance = Math.max(chance * 0.2, 2);
     }
 
