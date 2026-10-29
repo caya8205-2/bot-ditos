@@ -120,16 +120,22 @@ module.exports = {
             const referencedMessage = await resolveReferencedMessage(message);
             let replyContextPrompt = null;
             if (referencedMessage) {
-                const refAuthor = referencedMessage.author?.username || 'seseorang';
+                const isReplyingToBot = referencedMessage.author?.id === client.user.id;
+                const refAuthor = isReplyingToBot
+                    ? 'kamu (Bot Ditos)'
+                    : (referencedMessage.author?.username || 'seseorang');
                 const refText = (referencedMessage.content || '').trim();
                 const refHasImage = getImageAttachments(referencedMessage).length > 0;
                 const refBody = refText || (refHasImage ? '[mengirim gambar]' : '[pesan kosong]');
                 replyContextPrompt = {
                     role: 'system',
-                    content:
-                        `User yang chat denganmu sekarang sedang membalas pesan lama dari ${refAuthor}:\n` +
-                        `"${refBody.slice(0, 400)}"\n\n` +
-                        `Gunakan pesan yang dibalas ini sebagai konteks utama, karena komentar user kemungkinan menanggapi isi pesan tersebut.`,
+                    content: isReplyingToBot
+                        ? `User yang chat denganmu sekarang sedang me-reply balasan/perkataanmu sebelumnya:\n` +
+                          `"${refBody.slice(0, 600)}"\n\n` +
+                          `Pahami bahwa ini adalah kelanjutan dari obrolan kalian sebelumnya. Tanggapi dengan nyambung.`
+                        : `User yang chat denganmu sekarang sedang membalas pesan lama dari ${refAuthor}:\n` +
+                          `"${refBody.slice(0, 400)}"\n\n` +
+                          `Gunakan pesan yang dibalas ini sebagai konteks utama, karena komentar user kemungkinan menanggapi isi pesan tersebut.`,
                 };
             }
 
