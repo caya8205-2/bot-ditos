@@ -1,5 +1,5 @@
 const { EmbedBuilder } = require('discord.js');
-const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo } = require('../../utils/llmManager');
+const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo, isVisionSupported } = require('../../utils/llmManager');
 const { fetchAndProcessImage, analyzeImageWithGemini } = require('../../utils/geminiManager');
 const { replyEmbedAndSave, saveToChannelHistory } = require('../../utils/helpers');
 const { OWNER_ID } = require('../../config');
@@ -112,8 +112,12 @@ module.exports = {
             await message.channel.send('🤔 Hmm, let me think...');
 
             const completion = await callLLMWithFallback(async (client, boundInfo) => {
+                const boundSupportsVision = boundInfo?.model
+                    ? isVisionSupported(boundInfo.model)
+                    : getActiveChatModelInfo().supportsVision;
+
                 let effectiveUserContent = userContent;
-                if (imageProcessedData && boundInfo?.model && !getActiveChatModelInfo().supportsVision && !boundInfo.model.includes('vision') && !boundInfo.model.includes('gemini') && !boundInfo.model.includes('gpt-4o')) {
+                if (imageProcessedData && !boundSupportsVision) {
                     effectiveUserContent = `Jelasin ini dengan cara yang SUPER gampang dipahami: ${basePromptText}`;
                 }
 

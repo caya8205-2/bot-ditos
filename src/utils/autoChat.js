@@ -1,6 +1,6 @@
 const { channelHistory, botActivityTracker, lastUserActivity } = require('../data/state');
 const state = require('../data/state');
-const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo } = require('./llmManager');
+const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo, isVisionSupported, isVideoSupported } = require('./llmManager');
 const { preparePromptMessages } = require('./promptBuilder');
 const { extractReactionAndCleanReply } = require('./helpers');
 const {
@@ -368,7 +368,34 @@ async function generateAutoReply(message, textContent) {
 
             const completion = await callLLMWithFallback(async (client, boundInfo) => {
                 const boundModel = boundInfo?.model;
-                const needsLargeBudget = (imageParts.length > 0 || videoParts.length > 0) || isThinkingUnavoidable(boundModel);
+                const boundSupportsVision = boundModel
+                    ? isVisionSupported(boundModel)
+                    : getActiveChatModelInfo().supportsVision;
+
+                const safeVideoParts = videoParts.filter(
+                    (p) => p.type !== 'file' && p.type !== 'video_url'
+                );
+                const usableVideoParts = boundModel && isVideoSupported(boundModel)
+                    ? videoParts
+                    : safeVideoParts;
+
+                const mediaParts = boundSupportsVision
+                    ? [...imageParts, ...usableVideoParts]
+                    : [];
+
+                const userPromptText = `Ini pesan terbaru dari ${message.author.username}:\n"${userTextWithMedia}"\n\nReply secara natural dan singkat.`;
+
+                const effectiveUserContent = mediaParts.length
+                    ? [
+                        {
+                            type: 'text',
+                            text: userPromptText,
+                        },
+                        ...mediaParts,
+                    ]
+                    : userPromptText;
+
+                const needsLargeBudget = mediaParts.length > 0 || isThinkingUnavoidable(boundModel);
                 const maxTokens = needsLargeBudget ? 1800 : 600;
 
                 return await client.chat.completions.create({
@@ -427,16 +454,7 @@ async function generateAutoReply(message, textContent) {
                         },
                         {
                             role: 'user',
-                            content: (imageParts.length || videoParts.length)
-                                ? [
-                                    {
-                                        type: 'text',
-                                        text: `Ini pesan terbaru dari ${message.author.username}:\n"${userTextWithMedia}"\n\nReply secara natural dan singkat.`,
-                                    },
-                                    ...imageParts,
-                                    ...videoParts,
-                                ]
-                                : `Ini pesan terbaru dari ${message.author.username}:\n"${userTextWithMedia}"\n\nReply secara natural dan singkat.`
+                            content: effectiveUserContent
                         }
                     ], { label: 'auto-chat' }),
                     temperature: 0.85,

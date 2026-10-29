@@ -194,9 +194,31 @@ function createModelBoundClient(client, model, transformOptions = (options) => o
     // Parameter untuk mematikan thinking dipasang di sini supaya berlaku untuk
     // semua pemanggil tanpa perlu diulang di setiap call site.
     const thinkingParams = require('./thinkingControl').buildThinkingParams(model);
+    const supportsVision = isVisionSupported(model);
 
     const create = async (options = {}) => {
-        const merged = transformOptions({ ...thinkingParams, ...options, model });
+        let merged = transformOptions({ ...thinkingParams, ...options, model });
+
+        // Normalisasi pesan untuk model non-vision:
+        // Provider text-only seperti Groq melempar 400 "content must be a string"
+        // jika dikirimi content berbentuk array of parts. Jika model tidak mendukung vision,
+        // ekstrak teksnya dan gabungkan menjadi string tunggal.
+        if (!supportsVision && Array.isArray(merged.messages)) {
+            merged = {
+                ...merged,
+                messages: merged.messages.map((msg) => {
+                    if (Array.isArray(msg?.content)) {
+                        const text = msg.content
+                            .filter((part) => part && (part.type === 'text' || typeof part === 'string'))
+                            .map((part) => (typeof part === 'string' ? part : part.text || ''))
+                            .filter(Boolean)
+                            .join('\n');
+                        return { ...msg, content: text };
+                    }
+                    return msg;
+                }),
+            };
+        }
 
         if (!Object.keys(thinkingParams).length) {
             return client.chat.completions.create(merged);

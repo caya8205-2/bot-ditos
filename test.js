@@ -124,6 +124,46 @@ async function testAll() {
         console.log(' -> PASS: router fallback model used before Groq');
     }
 
+    console.log('\n[TEST] Checking non-vision model message sanitization (array to string flattening)...');
+    {
+        let capturedMessages = null;
+        const fakeGroq = {
+            chat: {
+                completions: {
+                    create: async (opts) => {
+                        capturedMessages = opts.messages;
+                        return { choices: [{ message: { content: 'ok' } }] };
+                    },
+                },
+            },
+        };
+        const groqBoundClient = llm.createModelBoundClient(fakeGroq, llm.GROQ_FALLBACK_MODEL);
+        await groqBoundClient.chat.completions.create({
+            messages: [
+                { role: 'system', content: 'system prompt' },
+                {
+                    role: 'user',
+                    content: [
+                        { type: 'text', text: 'teks pertanyaan user' },
+                        { type: 'image_url', image_url: { url: 'https://cdn.discord/test.png' } },
+                    ],
+                },
+            ],
+        });
+        assert.ok(capturedMessages, 'create harus dipanggil');
+        assert.strictEqual(
+            typeof capturedMessages[1].content,
+            'string',
+            'Model non-vision (Groq) tidak boleh menerima content berbentuk array'
+        );
+        assert.strictEqual(
+            capturedMessages[1].content,
+            'teks pertanyaan user',
+            'Teks harus diekstrak dan dipertahankan saat content di-flatten'
+        );
+        console.log(' -> PASS: non-vision client automatically flattens multipart content to string');
+    }
+
     console.log('\n[TEST] Checking fallback provider routing (per-target provider)...');
     {
         const nm = require('./src/utils/ninerManager');
