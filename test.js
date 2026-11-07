@@ -632,6 +632,30 @@ async function testAll() {
         console.log(' -> PASS: video diblokir di provider, gambar tetap jalan');
     }
 
+    console.log('\n[TEST] Checking audio jitter buffer waits for data before playback...');
+    {
+        const { PassThrough } = require('stream');
+        const vm = require('./src/utils/voiceManager');
+        assert.strictEqual(typeof vm.waitForPrebuffer, 'function', 'waitForPrebuffer harus diekspor');
+        assert.ok(vm.PREBUFFER_BYTES >= 64 * 1024, 'prebuffer minimal 4 detik audio');
+
+        // Sumber yang mengalir: harus selesai begitu ambang byte tercapai.
+        const flowing = new PassThrough({ highWaterMark: 8192 });
+        setTimeout(() => flowing.write(Buffer.alloc(4096)), 20);
+        setTimeout(() => flowing.write(Buffer.alloc(4096)), 40);
+        const reached = await vm.waitForPrebuffer(flowing, 8192, 2000);
+        assert.strictEqual(reached, true, 'prebuffer harus true saat data cukup');
+
+        // Sumber diam: harus menyerah tepat waktu, bukan menggantung.
+        const idle = new PassThrough();
+        const t0 = Date.now();
+        const timedOut = await vm.waitForPrebuffer(idle, 8192, 120);
+        const waited = Date.now() - t0;
+        assert.strictEqual(timedOut, false, 'prebuffer harus false saat timeout');
+        assert.ok(waited >= 100 && waited < 1500, `timeout harus sekitar 120ms, dapat ${waited}ms`);
+        console.log(' -> PASS: jitter buffer menunggu data dan tidak menggantung');
+    }
+
     console.log('\n[TEST] Checking thinking control keeps reasoning out of replies...');
     {
         const tc = require('./src/utils/thinkingControl');

@@ -23,6 +23,41 @@ const musicCache = require('./musicCache');
 const { getPrefetched, consumePrefetch, schedulePrefetch } = require('./prefetchManager');
 
 const { PassThrough, Readable } = require('stream');
+
+// ─── Jitter buffer ────────────────────────────────────────────────────────────
+// Stream sumber (yt-dlp / Innertube) datang lebih cepat dari realtime, tapi
+// tidak rata. Kalau player membaca saat buffer kosong, @discordjs/voice
+// mengirim SILENCE_FRAME tiap 20 ms, dan itulah suara "kresek"/patah-patah yang
+// terdengar. Jadi playback ditahan dulu sampai ada beberapa detik audio siap.
+const PREBUFFER_BYTES = 96 * 1024;        // ≈6 detik pada opus 128 kbps
+const PREBUFFER_TIMEOUT_MS = 5000;
+const STREAM_HIGH_WATER_MARK = 256 * 1024;
+
+function waitForPrebuffer(source, minBytes, timeoutMs) {
+    return new Promise((resolve) => {
+        let total = 0;
+        let settled = false;
+
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            source.removeListener('data', onData);
+            source.removeListener('end', onEnd);
+            resolve(ok);
+        };
+        const onData = (chunk) => {
+            total += chunk.length;
+            if (total >= minBytes) finish(true);
+        };
+        const onEnd = () => finish(false);
+
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        source.on('data', onData);
+        source.on('end', onEnd);
+    });
+}
+
 const {
     getAudioFilePath,
     getTempAudioFilePath,
@@ -226,6 +261,9 @@ async function playNext(guildId) {
 
                 const res = await fetch(streamUrl, { headers: { ...headers, Range: 'bytes=0-1048576' } });
                 if (res.ok) {
+                    // Body probe tidak dipakai; lepaskan socket-nya supaya tidak
+                    // ikut memakan bandwidth selama lagu diputar.
+                    try { await res.body?.cancel(); } catch {}
                     const fullRes = await fetch(streamUrl, { headers });
                     if (fullRes.ok) {
                         const bodyStream = Readable.fromWeb(fullRes.body);
@@ -247,9 +285,14 @@ async function playNext(guildId) {
                 const videoUrl = song.url || `https://www.youtube.com/watch?v=${song.videoId}`;
                 const ytProc = spawn('yt-dlp', [
                     '-o', '-',
-                    '-f', 'bestaudio/18/best',
-                    '--extractor-args', 'youtube:player_client=android',
+                    // Utamakan audio-only opus. `player_client=android` sekarang
+                    // SABR-only sehingga bestaudio tidak tersedia dan yt-dlp jatuh
+                    // ke format 18 (mp4 + H.264), yang membuat ffmpeg mendekode
+                    // video tanpa perlu (bandwidth & CPU naik, stream gampang stall).
+                    '-f', 'bestaudio[acodec=opus]/bestaudio/18/best',
+                    '--extractor-args', 'youtube:player_client=default,android',
                     '--no-playlist',
+                    '--no-warnings',
                     '--quiet',
                     videoUrl
                 ], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -301,8 +344,11 @@ async function playNext(guildId) {
             });
         }
 
-        const passThrough = new PassThrough();
+        const passThrough = new PassThrough({ highWaterMark: STREAM_HIGH_WATER_MARK });
         child.stdout.pipe(passThrough);
+
+        // Jitter buffer: tunggu beberapa detik audio sebelum player mulai.
+        await waitForPrebuffer(child.stdout, PREBUFFER_BYTES, PREBUFFER_TIMEOUT_MS);
 
         const resource = createAudioResource(passThrough, {
             inputType: StreamType.OggOpus,
@@ -440,8 +486,12 @@ async function seekAudio(guildId, targetSeconds) {
             console.error('[Music] FFmpeg seek error:', err.message);
         });
 
-        const passThrough = new PassThrough();
+        const passThrough = new PassThrough({ highWaterMark: STREAM_HIGH_WATER_MARK });
         child.stdout.pipe(passThrough);
+
+        // Jitter buffer juga dipakai saat seek, supaya hasil lompatan tidak
+        // langsung patah-patah karena sumbernya belum siap.
+        await waitForPrebuffer(child.stdout, PREBUFFER_BYTES, PREBUFFER_TIMEOUT_MS);
 
         const resource = createAudioResource(passThrough, {
             inputType: StreamType.OggOpus,
@@ -528,4 +578,4 @@ async function ttsGoogle(text, outputFileName) {
     });
 }
 
-module.exports = { playNext, playLocalSound, ttsGoogle, resolveSong, seekAudio, getElapsedSeconds, playPrevious };
+module.exports = { playNext, playLocalSound, ttsGoogle, resolveSong, seekAudio, getElapsedSeconds, playPrevious, waitForPrebuffer, PREBUFFER_BYTES };
