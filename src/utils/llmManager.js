@@ -1,10 +1,6 @@
 
 
 const {
-    LOCAL_LLM_MODEL,
-    getLocalLLMClient,
-} = require('./localLLMManager');
-const {
     GROQ_KEYS,
     callGroqWithFallback,
 } = require('./groqManager');
@@ -42,15 +38,9 @@ function getCooldownConfig() {
     };
 }
 
-const LOCAL_LLM_FALLBACK_COOLDOWN_MS = Math.max(
-    10000,
-    Number(process.env.LOCAL_LLM_FALLBACK_COOLDOWN_MS) || 5 * 60 * 1000
-);
 const NINER_FALLBACK_COOLDOWN_MS = getCooldownConfig().routerMs;
 const GROQ_FALLBACK_MODEL = getGroqModel();
 
-let localUnavailableUntil = 0;
-let lastLocalError = null;
 let ninerUnavailableUntil = 0;
 let lastNinerError = null;
 
@@ -287,15 +277,6 @@ function isGroqFallbackAvailable() {
     return GROQ_KEYS.length > 0;
 }
 
-function markLocalUnavailable(error) {
-    lastLocalError = error;
-    localUnavailableUntil = Date.now() + LOCAL_LLM_FALLBACK_COOLDOWN_MS;
-    console.warn(
-        `[LLM] Local unavailable: ${error?.message || error}. ` +
-        `Using fallback for ${Math.ceil(LOCAL_LLM_FALLBACK_COOLDOWN_MS / 1000)}s.`
-    );
-}
-
 function isConnectivityError(error) {
     if (!error) return false;
     const msg = (error.message || '').toLowerCase();
@@ -476,21 +457,19 @@ function getLLMProviderStatus() {
             available: isGroqFallbackAvailable(),
             supportsVision: isVisionSupported(GROQ_FALLBACK_MODEL),
         },
-        localUnavailableUntil,
-        localOnCooldown: Date.now() < localUnavailableUntil,
-        lastLocalError: lastLocalError?.message || null,
     };
 }
 
 module.exports = {
-    LLM_MODEL: LOCAL_LLM_MODEL,
+    // Nama model pelayan request selalu ditentukan oleh createModelBoundClient,
+    // jadi nilai ini hanya placeholder untuk payload yang dibangun pemanggil.
+    LLM_MODEL: getNinerModel(),
     getNinerModel,
     getNinerFallbackModel,
     getGroqModel,
     getCooldownConfig,
     NINER_FALLBACK_COOLDOWN_MS,
     GROQ_FALLBACK_MODEL,
-    LOCAL_LLM_FALLBACK_COOLDOWN_MS,
     callLLMWithFallback,
     createModelBoundClient,
     getRouterModelChain,

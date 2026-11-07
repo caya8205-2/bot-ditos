@@ -180,7 +180,7 @@ function getConfig() {
 
 /**
  * Ambil satu bagian config sebagai objek.
- * @param {string} name misal 'vision', 'auto_chat', 'local_llm'
+ * @param {string} name misal 'vision', 'auto_chat', 'prompt'
  * @param {object} [defaults] nilai bawaan kalau bagian itu tidak ada
  */
 function getSection(name, defaults = {}) {

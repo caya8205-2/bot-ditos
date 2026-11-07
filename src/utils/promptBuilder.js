@@ -5,14 +5,14 @@ const botConfig = require('./botConfig');
 const DEFAULT_INPUT_TOKEN_BUDGET = 6000;
 
 /**
- * Budget token dan metrik prompt dibaca dari config.yaml (local_llm.
+ * Budget token dan metrik prompt dibaca dari config.yaml (prompt.
  * input_token_budget dan prompt_metrics.enabled), dengan env sebagai cadangan.
  */
 const INPUT_TOKEN_BUDGET = Math.max(
     1000,
     botConfig.asNumber(
-        botConfig.getSection('local_llm', {}).input_token_budget,
-        Number(process.env.LOCAL_LLM_INPUT_TOKEN_BUDGET) || DEFAULT_INPUT_TOKEN_BUDGET
+        botConfig.getSection('prompt', {}).input_token_budget,
+        Number(process.env.PROMPT_INPUT_TOKEN_BUDGET) || DEFAULT_INPUT_TOKEN_BUDGET
     )
 );
 const PROMPT_METRICS_ENABLED = botConfig.asBool(

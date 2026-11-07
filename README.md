@@ -29,7 +29,7 @@ Kalau mau clone dan gak sreg sama personality-nya, tinggal ubah System Prompt di
 - **Chat**: `d!chat` / `d!c` — ngobrol santai sama bot, punya personality unik
 - **Memory Persisten**: Bot bisa inget info per user & server via `d!rem`, `d!rec`, `d!forg` — disimpan ke SQLite, aman dari corrupt
 - **Vision**: Bisa "lihat" dan komentarin gambar yang dikirim
-- **LLM Stack**: Local LLM (KoboldCpp) → 9router → Groq sebagai fallback bertingkat. Auto-switch kalau salah satu down
+- **LLM Stack**: Provider dari `config.yaml` (chat → fallback → Groq) dengan model routing per model dan cooldown otomatis. Provider baru cukup ditambah `name`, `base_url`, dan `key_env`
 
 ### 🎵 Music Player
 - **Direct Spotify Player**: Stream audio 320kbps instan langsung dari CDN Spotify via binary native `spotstream` (Vorbis PCM pipe, support personalized Daily Mix / Made for You)
@@ -83,7 +83,6 @@ bot-ditos/
 ## Requirements
 
 - **Node.js** >= 18
-- **KoboldCpp** (opsional, untuk local LLM) — jalankan di `http://127.0.0.1:5001`
 - Akun Discord Developer (bot token)
 - Spotify Developer Web API Key (buat spotify metadata, berguna buat fitur play musik)
 
@@ -107,13 +106,10 @@ Copy dari `env.example`, lalu isi:
 # Discord
 DISCORD_TOKEN=token_discord_kamu
 
-# LLM — Local (primary)
-# Opsional, bisa ganti urutan fallback nya di `src/utils/llmManager.js`
-LOCAL_LLM_BASE_URL=http://127.0.0.1:5001/v1
-LOCAL_LLM_MODEL=Qwen2-VL-2B-Instruct-Q8_0.gguf
-LOCAL_LLM_TIMEOUT_MS=120000
-LOCAL_LLM_FALLBACK_COOLDOWN_MS=300000
-LOCAL_LLM_INPUT_TOKEN_BUDGET=6000
+# LLM — provider
+# Semua provider, model, dan routing diatur di config.yaml. .env hanya menyimpan key.
+NINER_LOCAL_API_KEY=
+ZENMUX_API_KEY=
 
 # LLM — 9router (fallback 1)
 9ROUTER_BASE_URL=

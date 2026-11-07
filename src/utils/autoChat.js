@@ -46,7 +46,7 @@ const AUTO_CHAT_DEFAULTS = {
         max_idle_ms: 2 * 60 * 60 * 1000,
     },
     trigger_keywords: [
-        'ditos', 'bot', 'ai', 'gemini', 'kobold',
+        'ditos', 'bot', 'ai', 'gemini',
         'coding', 'ngoding', 'error', 'bug', 'help',
         'musik', 'lagu', 'game', 'bot ditos', 'anime', 'gaming', 'geming',
     ],
