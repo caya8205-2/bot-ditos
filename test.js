@@ -656,6 +656,44 @@ async function testAll() {
         console.log(' -> PASS: jitter buffer menunggu data dan tidak menggantung');
     }
 
+    console.log('\n[TEST] Checking model selector keeps local provider model ids without slash...');
+    {
+        const cat = require('./src/utils/modelCatalog');
+        const bc = require('./src/utils/botConfig');
+        const modelCmd = require('./src/commands/admin/model');
+        const fetchProviderModels = modelCmd.internals.fetchProviderModels;
+        assert.strictEqual(typeof fetchProviderModels, 'function', 'fetchProviderModels harus bisa dites');
+
+        const original = cat.loadCatalog;
+        try {
+            // Server lokal (llama.cpp) memberi nama model polos tanpa "/".
+            if (bc.getProviderByName('llama-cpp')) {
+                cat.loadCatalog = async () => new Map([
+                    ['gemma-4-e4b-hauhau', { vision: true, video: false }],
+                ]);
+                const local = await fetchProviderModels('llama-cpp');
+                assert.strictEqual(local.total, 1, 'model lokal tanpa "/" tidak boleh dibuang');
+                assert.strictEqual(local.models[0].id, 'gemma-4-e4b-hauhau');
+            }
+
+            // Gateway remote besar tetap memfilter entri sampah.
+            const remote = bc.getProviders().find((p) => !/^(https?:\/\/)(127\.0\.0\.1|localhost|\[::1\])(:|\/)/i.test(p.base_url || ''));
+            if (remote) {
+                const junk = new Map([
+                    ['9router', { vision: false, video: false }],
+                    ...Array.from({ length: 12 }, (_, i) => [`vendor/model-${i}`, { vision: false, video: false }]),
+                ]);
+                cat.loadCatalog = async () => junk;
+                const filtered = await fetchProviderModels(remote.name);
+                assert.strictEqual(filtered.total, 12, 'entri sampah tanpa "/" harus difilter di gateway besar');
+                assert(!filtered.models.some((m) => m.id === '9router'), 'entri "9router" harus dibuang');
+            }
+        } finally {
+            cat.loadCatalog = original;
+        }
+        console.log(' -> PASS: id model lokal dipertahankan, sampah gateway tetap difilter');
+    }
+
     console.log('\n[TEST] Checking thinking control keeps reasoning out of replies...');
     {
         const tc = require('./src/utils/thinkingControl');

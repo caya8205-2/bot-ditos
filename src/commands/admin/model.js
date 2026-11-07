@@ -138,33 +138,54 @@ function buildModelEmbed({ target, providerName, models, page, activeModel, tota
  */
 async function fetchProviderModels(providerName) {
     const provider = botConfig.getProviderByName(providerName);
-    if (!provider) return { models: [], total: 0 };
+    if (!provider) return { models: [], total: 0, entries: 0, filteredOut: 0 };
 
     const byId = await catalog.loadCatalog({
         baseURL: provider.base_url,
-        apiKey: botConfig.resolveProviderKey(provider),
+        apiKey: provider.apiKey || botConfig.resolveProviderKey(provider),
         label: provider.name,
     });
 
-    if (!byId) return { models: [], total: 0 };
+    if (!byId) return { models: [], total: 0, entries: 0, filteredOut: 0 };
 
-    const all = [...byId.entries()]
+    const entries = [...byId.entries()];
+
+    // Sebagian katalog gateway pihak ketiga memuat entri yang bukan model sama
+    // sekali, misal "9router" atau "sementara". Entri seperti itu tidak punya
+    // "/" dan hanya menghasilkan error kalau dipilih.
+    //
+    // Tapi server lokal (llama.cpp, Ollama) justru sering memberi satu nama
+    // model polos tanpa "/", misal "gemma-4-e4b-hauhau". Filter buta akan
+    // membuang satu-satunya model yang tersedia, jadi filter hanya diterapkan
+    // pada provider remote dengan katalog besar.
+    const isLocalProvider = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/)/i.test(provider.base_url || '');
+    const appliesJunkFilter = !isLocalProvider && entries.length > 10;
+
+    const kept = appliesJunkFilter
+        ? entries.filter(([id]) => id.includes('/'))
+        : entries;
+
+    // Kalau filter justru mengosongkan daftar, tetap tampilkan apa adanya:
+    // lebih baik user melihat nama model asli daripada daftar kosong.
+    const usable = kept.length ? kept : entries;
+
+    const all = usable
         .map(([id, info]) => ({
             id,
             vision: info.vision,
             video: info.video,
         }))
-        // Sebagian katalog pihak ketiga memuat entri yang bukan model sama
-        // sekali, misal "9router" atau "sementara". Entri seperti itu tidak
-        // punya "/" dan hanya akan menghasilkan error kalau dipilih.
-        .filter((m) => m.id.includes('/'));
+        .sort((a, b) => {
+            if (a.vision !== b.vision) return a.vision ? -1 : 1;
+            return a.id.localeCompare(b.id);
+        });
 
-    all.sort((a, b) => {
-        if (a.vision !== b.vision) return a.vision ? -1 : 1;
-        return a.id.localeCompare(b.id);
-    });
-
-    return { models: all, total: all.length };
+    return {
+        models: all,
+        total: all.length,
+        entries: entries.length,
+        filteredOut: entries.length - kept.length,
+    };
 }
 
 function buildModelSelect(sessionId, page, models, activeModel) {
@@ -270,18 +291,26 @@ async function showModels(ctx, sessionId, targetKey, isInteraction = false, opts
             : ctx.reply({ embeds: [embed] });
     }
 
-    const { models, total } = await fetchProviderModels(providerName);
+    const { models, total, entries, filteredOut } = await fetchProviderModels(providerName);
     session.models = models;
     session.providerName = providerName;
     session.targetKey = targetKey;
     session.activeModel = value.model;
 
     if (!models.length) {
+        console.warn(
+            `[Model] ${providerName}: katalog ${entries} entri, ${filteredOut} difilter, ` +
+            `${models.length} dipakai`
+        );
         const embed = new EmbedBuilder()
             .setTitle(`⚙ ${target.label}`)
             .setDescription(
-                `❌ Tidak bisa membaca daftar model dari \`${providerName}\`.\n` +
-                'Pastikan base URL dan API key provider benar.'
+                entries === 0
+                    ? `❌ Tidak bisa membaca daftar model dari \`${providerName}\`.\n` +
+                      'Provider tidak mengembalikan model apa pun. Pastikan base URL dan API key provider benar.'
+                    : `⚠️ \`${providerName}\` mengembalikan ${entries} entri, ` +
+                      'tapi semuanya tidak dikenali sebagai nama model.\n' +
+                      'Cek output `GET /v1/models` provider tersebut.'
             )
             .setColor(0xed4245);
         return isInteraction
@@ -440,6 +469,7 @@ module.exports = {
         buildProviderSelect,
         buildProviderEmbed,
         buildModelSelect,
+        fetchProviderModels,
         SESSION_TTL_MS,
     },
 
