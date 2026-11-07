@@ -17,6 +17,9 @@ const {
     StringSelectMenuOptionBuilder,
     ButtonBuilder,
     ButtonStyle,
+    ModalBuilder,
+    TextInputBuilder,
+    TextInputStyle,
     PermissionFlagsBits,
 } = require('discord.js');
 
@@ -60,6 +63,8 @@ function createSession(sessionId, ownerId) {
         models: [],
         page: 0,
         activeModel: null,
+        // Kata kunci pencarian model. Kosong berarti tampilkan semua.
+        query: '',
         timer,
     });
 }
@@ -114,14 +119,34 @@ function buildTargetSelect(sessionId, summary) {
     );
 }
 
-function buildModelEmbed({ target, providerName, models, page, activeModel, total }) {
+/**
+ * Saring daftar model dengan kata kunci.
+ *
+ * Semua kata harus muncul di id model (AND), tidak peka huruf besar/kecil.
+ * Contoh: "gemini flash" hanya cocok untuk id yang memuat keduanya.
+ */
+function filterModels(models, query) {
+    const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return models;
+    return models.filter((m) => {
+        const hay = String(m.id || '').toLowerCase();
+        return terms.every((t) => hay.includes(t));
+    });
+}
+
+function buildModelEmbed({ target, providerName, models, page, activeModel, total, query, allCount }) {
     const totalPages = Math.max(1, Math.ceil(models.length / MODELS_PER_PAGE));
+    const filterLine = query
+        ? `**Filter:** \`${query}\` · ${models.length} dari ${allCount ?? models.length} model\n`
+        : '';
+
     return new EmbedBuilder()
         .setTitle(`⚙ ${target.label}`)
         .setDescription(
             `**Provider:** \`${providerName}\`\n` +
-            `**Sekarang:** \`${activeModel || 'belum diset'}\`\n\n` +
-            `Pilih model dari daftar di bawah. ` +
+            `**Sekarang:** \`${activeModel || 'belum diset'}\`\n` +
+            filterLine +
+            `\nPilih model dari daftar di bawah. ` +
             `(${models.length} model, halaman ${page + 1}/${totalPages})`
         )
         .setFooter({
@@ -224,8 +249,8 @@ function buildModelSelect(sessionId, page, models, activeModel) {
  * dari tombol aksi. Menggabungkan keenamnya dalam satu baris membuat seluruh
  * pesan ditolak dengan "Must be between 1 and 5 in length".
  */
-function buildNavRows(sessionId, page, totalPages) {
-    const pagination = new ActionRowBuilder().addComponents(
+function buildNavRows(sessionId, page, totalPages, opts = {}) {
+    const paginationButtons = [
         new ButtonBuilder()
             .setCustomId(`model_page:${sessionId}:${page - 1}`)
             .setLabel('◀')
@@ -235,8 +260,24 @@ function buildNavRows(sessionId, page, totalPages) {
             .setCustomId(`model_page:${sessionId}:${page + 1}`)
             .setLabel('▶')
             .setStyle(ButtonStyle.Secondary)
-            .setDisabled(page >= totalPages - 1)
-    );
+            .setDisabled(page >= totalPages - 1),
+        new ButtonBuilder()
+            .setCustomId(`model_search:${sessionId}`)
+            .setLabel(opts.hasQuery ? '🔍 Cari lagi' : '🔍 Cari model')
+            .setStyle(ButtonStyle.Primary),
+    ];
+
+    if (opts.hasQuery) {
+        paginationButtons.push(
+            new ButtonBuilder()
+                .setCustomId(`model_searchclear:${sessionId}`)
+                .setLabel('✖ Hapus filter')
+                .setStyle(ButtonStyle.Secondary)
+        );
+    }
+
+    // Discord membatasi 5 komponen per baris, jadi navigasi dan aksi dipisah.
+    const pagination = new ActionRowBuilder().addComponents(...paginationButtons);
 
     const actions = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -258,6 +299,31 @@ function buildNavRows(sessionId, page, totalPages) {
     );
 
     return [pagination, actions];
+}
+
+/**
+ * Modal pencarian model.
+ *
+ * Katalog provider berbayar (ZenMux, dsb.) bisa berisi ratusan model, jadi
+ * menelusuri halaman satu per satu tidak praktis. Modal dipakai karena Discord
+ * tidak menyediakan input teks bebas di dalam pesan biasa.
+ */
+async function showSearchModal(interaction, sessionId, session) {
+    const modal = new ModalBuilder()
+        .setCustomId(`model_search_modal:${sessionId}`)
+        .setTitle('Cari model');
+
+    const input = new TextInputBuilder()
+        .setCustomId('query')
+        .setLabel('Kata kunci (kosongkan untuk hapus filter)')
+        .setPlaceholder('contoh: gemini, glm, deepseek, claude')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(80)
+        .setValue(session.query || '');
+
+    modal.addComponents(new ActionRowBuilder().addComponents(input));
+    return interaction.showModal(modal);
 }
 
 /**
@@ -318,23 +384,62 @@ async function showModels(ctx, sessionId, targetKey, isInteraction = false, opts
             : ctx.reply({ embeds: [embed] });
     }
 
-    const totalPages = Math.max(1, Math.ceil(models.length / MODELS_PER_PAGE));
+    const query = session.query || '';
+    const visible = filterModels(models, query);
+
+    if (!visible.length) {
+        const embed = new EmbedBuilder()
+            .setTitle(`⚙ ${target.label}`)
+            .setDescription(
+                `**Provider:** \`${providerName}\`\n` +
+                `**Filter:** \`${query}\`\n\n` +
+                `❌ Tidak ada model yang cocok. Coba kata kunci lain, atau hapus filternya.`
+            )
+            .setColor(0xed4245);
+
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`model_search:${sessionId}`)
+                .setLabel('🔍 Cari lagi')
+                .setStyle(ButtonStyle.Primary),
+            new ButtonBuilder()
+                .setCustomId(`model_searchclear:${sessionId}`)
+                .setLabel('✖ Hapus filter')
+                .setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder()
+                .setCustomId(`model_providerback:${sessionId}`)
+                .setLabel('↩ Ganti provider')
+                .setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder()
+                .setCustomId(`model_back:${sessionId}`)
+                .setLabel('↩ Ganti target')
+                .setStyle(ButtonStyle.Secondary)
+        );
+
+        return isInteraction
+            ? ctx.editReply({ embeds: [embed], components: [row] })
+            : ctx.reply({ embeds: [embed], components: [row] });
+    }
+
+    const totalPages = Math.max(1, Math.ceil(visible.length / MODELS_PER_PAGE));
     const page = Math.min(session.page, totalPages - 1);
     session.page = page;
 
     const embed = buildModelEmbed({
         target,
         providerName,
-        models,
+        models: visible,
         page,
         activeModel: session.activeModel,
         total,
+        query,
+        allCount: models.length,
     });
     if (opts.notice) embed.setDescription(`${opts.notice}\n\n${embed.data.description}`);
 
     const components = [
-        buildModelSelect(sessionId, page, models, session.activeModel),
-        ...buildNavRows(sessionId, page, totalPages),
+        buildModelSelect(sessionId, page, visible, session.activeModel),
+        ...buildNavRows(sessionId, page, totalPages, { hasQuery: Boolean(query) }),
     ];
 
     return isInteraction
@@ -469,7 +574,10 @@ module.exports = {
         buildProviderSelect,
         buildProviderEmbed,
         buildModelSelect,
+        buildModelEmbed,
         fetchProviderModels,
+        filterModels,
+        showSearchModal,
         SESSION_TTL_MS,
     },
 
@@ -564,6 +672,7 @@ module.exports = {
 
             session.page = 0;
             session.providerName = null;
+            session.query = '';
             await interaction.deferUpdate();
             // Provider dulu: daftar model hanya bermakna untuk satu provider.
             await showProviders(interaction, sessionId, targetKey, true);
@@ -576,6 +685,7 @@ module.exports = {
 
             session.page = 0;
             session.providerName = providerName;
+            session.query = '';
             await interaction.deferUpdate();
             await showModels(interaction, sessionId, session.targetKey, true, { providerName });
             return true;
@@ -583,13 +693,37 @@ module.exports = {
 
         if (kind === 'model_providerback' && interaction.isButton()) {
             session.page = 0;
+            session.query = '';
             await interaction.deferUpdate();
             await showProviders(interaction, sessionId, session.targetKey, true);
             return true;
         }
 
+        if (kind === 'model_search' && interaction.isButton()) {
+            // showModal harus jadi respons pertama, jadi tidak boleh deferUpdate.
+            return showSearchModal(interaction, sessionId, session).then(() => true);
+        }
+
+        if (kind === 'model_searchclear' && interaction.isButton()) {
+            session.query = '';
+            session.page = 0;
+            await interaction.deferUpdate();
+            await showModels(interaction, sessionId, session.targetKey, true);
+            return true;
+        }
+
+        if (kind === 'model_search_modal' && interaction.isModalSubmit()) {
+            const raw = interaction.fields.getTextInputValue('query') || '';
+            session.query = raw.trim();
+            session.page = 0;
+            await interaction.deferUpdate();
+            await showModels(interaction, sessionId, session.targetKey, true);
+            return true;
+        }
+
         if (kind === 'model_back' && interaction.isButton()) {
             session.page = 0;
+            session.query = '';
             await interaction.deferUpdate();
             await showTargets(interaction, sessionId, true);
             return true;

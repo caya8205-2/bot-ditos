@@ -531,6 +531,46 @@ async function testAll() {
                 `tombol ${needed} harus ada di layar model`);
         }
 
+        // Pencarian model: katalog besar harus bisa dicari, bukan hanya di-next.
+        const searchRows = cmd.internals.buildNavRows('uji', 0, 9, { hasQuery: true })
+            .map((r) => (r.toJSON ? r.toJSON() : r));
+        for (const row of searchRows) {
+            const count = row.components?.length ?? 0;
+            assert(count >= 1 && count <= 5,
+                `ActionRow dengan pencarian harus 1-5 komponen, dapat ${count}`);
+        }
+        const searchIds = searchRows.flatMap((r) => (r.components || []).map((c) => c.custom_id));
+        assert(searchIds.some((id) => id.startsWith('model_search:')),
+            'tombol cari harus ada di layar model');
+        assert(searchIds.some((id) => id.startsWith('model_searchclear:')),
+            'tombol hapus filter harus muncul saat filter aktif');
+
+        const sample = [
+            { id: 'anthropic/claude-fable-5', vision: true },
+            { id: 'z-ai/glm-5.3-flash', vision: false },
+            { id: 'google/gemini-3-flash', vision: true },
+        ];
+        assert.strictEqual(cmd.internals.filterModels(sample, '').length, 3, 'tanpa filter semua tampil');
+        assert.strictEqual(cmd.internals.filterModels(sample, 'GLM')[0].id, 'z-ai/glm-5.3-flash',
+            'pencarian tidak peka huruf besar/kecil');
+        assert.strictEqual(cmd.internals.filterModels(sample, 'gemini flash')[0].id, 'google/gemini-3-flash',
+            'beberapa kata harus cocok semua');
+        assert.strictEqual(cmd.internals.filterModels(sample, 'tidakada').length, 0,
+            'kata kunci tanpa hasil mengembalikan daftar kosong');
+
+        const filteredEmbed = cmd.internals.buildModelEmbed({
+            target: bc.getModelTargets()[0],
+            providerName: 'zenmux',
+            models: sample.slice(0, 1),
+            page: 0,
+            activeModel: null,
+            total: 3,
+            query: 'glm',
+            allCount: 3,
+        }).toJSON();
+        assert(/Filter/.test(filteredEmbed.description || ''),
+            'embed harus menampilkan filter yang sedang aktif');
+
         // Dropdown provider tidak boleh punya option ter-default. Option yang
         // di-default tampil seolah sudah dipilih, dan memilih ulang nilai yang
         // sama tidak memicu interaksi sehingga langkah ke model tidak jalan.

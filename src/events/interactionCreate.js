@@ -8,7 +8,7 @@ module.exports = {
     name: 'interactionCreate',
     async execute(interaction, client) {
         // Selector model (d!model) memakai select menu dan tombol sendiri.
-        if (interaction.isButton() || interaction.isStringSelectMenu()) {
+        if (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) {
             const id = interaction.customId || '';
             if (id.startsWith('model_')) {
                 const command = client.commands?.get('model');
