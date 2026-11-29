@@ -10,7 +10,7 @@
 
 Bot Discord modular fitur lengkap yang dibangun pake **Discord.js v14**. Bot ini dibuat iseng-iseng berhadiah, awalnya codingan spaghetti satu file doang (5,4k lines), sekarang udah di-refactor jadi arsitektur modular yang rapih, stabil, dan gampang dikembangin.
 
-> **v2.2.1** — Deteksi vision/video tidak lagi bergantung pada cache katalog yang belum terisi, jadi gambarnya dikirim langsung ke model multimodal alih-alih dipaksa lewat vision manager.
+> **v2.4.0** — Deteksi vision/video tidak lagi bergantung pada cache katalog yang belum terisi, jadi gambarnya dikirim langsung ke model multimodal alih-alih dipaksa lewat vision manager.
 
 ---
 
