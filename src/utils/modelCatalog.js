@@ -279,11 +279,21 @@ async function lookupModelCapabilities(modelName) {
 
 /**
  * Prefetch katalog di background supaya panggilan pertama tidak menunggu.
+ * Promise-nya dikembalikan supaya pemanggil (mis. event ready) bisa menunggu
+ * kalau memang butuh cache terisi sebelum melayani pesan.
  */
 function warmCatalog() {
-    for (const provider of getCatalogProviders()) {
-        loadCatalog(provider).catch(() => {});
-    }
+    return Promise.allSettled(getCatalogProviders().map((provider) => loadCatalog(provider)));
+}
+
+// Deteksi kapabilitas versi sinkron hanya membaca cache. Kalau cache masih
+// dingin (provider baru hidup setelah bot start), pengisian cache dipicu di
+// belakang supaya panggilan berikutnya sudah akurat.
+let coldWarmStarted = false;
+function kickColdWarm() {
+    if (coldWarmStarted) return;
+    coldWarmStarted = true;
+    warmCatalog().catch(() => {});
 }
 
 function isVisionSupportedFallback(modelName) {
@@ -366,12 +376,14 @@ async function lookupThinkingInfo(modelName) {
 function isVisionSupportedSync(modelName) {
     const hit = findCached(modelName);
     if (hit) return hit.vision;
+    kickColdWarm();
     return isVisionSupportedFallback(modelName);
 }
 
 function isVideoSupportedSync(modelName) {
     const hit = findCached(modelName);
     if (!hit) {
+        kickColdWarm();
         // Katalog belum ter-cache: jangan percaya pola nama kalau provider chat
         // aktif memang membuang lampiran video.
         if (isActiveChatProviderBlocked()) return false;

@@ -1,5 +1,6 @@
 const { EmbedBuilder } = require('discord.js');
 const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo, isVisionSupported } = require('../../utils/llmManager');
+const { isVisionSupportedAsync } = require('../../utils/visionHelper');
 const { fetchAndProcessImage, analyzeImageWithGemini } = require('../../utils/geminiManager');
 const { replyEmbedAndSave, saveToChannelHistory } = require('../../utils/helpers');
 const { OWNER_ID } = require('../../config');
@@ -71,7 +72,7 @@ module.exports = {
             let imageDescription = null;
 
             if (attachedImage) {
-                if (activeModel.supportsVision) {
+                if (await isVisionSupportedAsync(activeModel.model)) {
                     try {
                         imageProcessedData = await fetchAndProcessImage(attachedImage.url);
                         console.log(`[ELI5] Menggunakan vision bawaan model utama (${activeModel.model})`);
@@ -112,9 +113,11 @@ module.exports = {
             await message.channel.send('🤔 Hmm, let me think...');
 
             const completion = await callLLMWithFallback(async (client, boundInfo) => {
-                const boundSupportsVision = boundInfo?.model
-                    ? isVisionSupported(boundInfo.model)
-                    : getActiveChatModelInfo().supportsVision;
+                const boundSupportsVision = typeof boundInfo?.supportsVision === 'boolean'
+                    ? boundInfo.supportsVision
+                    : (boundInfo?.model
+                        ? isVisionSupported(boundInfo.model)
+                        : getActiveChatModelInfo().supportsVision);
 
                 let effectiveUserContent = userContent;
                 if (imageProcessedData && !boundSupportsVision) {

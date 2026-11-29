@@ -212,7 +212,8 @@ module.exports = {
             }
 
             if (imageEntries.length) {
-                console.log(`[Chat] Menyertakan ${imageEntries.length} gambar ke prompt (model: ${activeModel.model}, vision: ${activeModel.supportsVision})`);
+                const directVision = imageEntries.some((entry) => entry.dataUrl);
+                console.log(`[Chat] Menyertakan ${imageEntries.length} gambar ke prompt (model: ${activeModel.model}, vision: ${directVision})`);
             }
 
             const imageDescriptions = [
@@ -314,9 +315,11 @@ module.exports = {
                 // aktif saat prompt dibangun (fallback router). Kalau model itu
                 // tidak vision capable, jangan kirim image part.
                 const boundModel = boundInfo?.model;
-                const boundSupportsVision = boundModel
-                    ? isVisionSupported(boundModel)
-                    : activeModel.supportsVision;
+                // Router sudah mengecek kapabilitas secara async; pakai hasil itu
+                // supaya gambar tidak hilang saat cache katalog masih dingin.
+                const boundSupportsVision = typeof boundInfo?.supportsVision === 'boolean'
+                    ? boundInfo.supportsVision
+                    : (boundModel ? isVisionSupported(boundModel) : activeModel.supportsVision);
 
                 // Video utuh hanya boleh dikirim kalau model yang melayani
                 // memang video-capable. Part hasil deskripsi/frame aman untuk

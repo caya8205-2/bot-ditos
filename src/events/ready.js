@@ -65,8 +65,9 @@ module.exports = {
         await restartAllReminders(client);
         startIdleChecker(client);
         // Prefetch katalog model supaya deteksi vision/video akurat sejak awal,
-        // bukan menunggu panggilan pertama.
-        warmModelCatalog();
+        // bukan menunggu panggilan pertama. Kalau provider sedang mati saat bot
+        // start, cache tetap kosong; jalur deteksi async akan mengisinya nanti.
+        await warmModelCatalog();
 
         const botStatus = [
             'd!help',

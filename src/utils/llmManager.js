@@ -17,7 +17,7 @@ const {
     callNiner,
     callNinerFallbackProvider,
 } = niner;
-const { isVisionSupported, isVideoSupported } = require('./visionHelper');
+const { isVisionSupported, isVisionSupportedAsync, isVideoSupported } = require('./visionHelper');
 
 const botConfig = require('./botConfig');
 
@@ -133,6 +133,12 @@ async function callRouterChain(requestFn, options = {}) {
         }
 
         try {
+            // Kapabilitas dicek async di sini supaya katalog bisa dimuat kalau
+            // cache masih kosong. Versi sinkron hanya membaca cache, dan kalau
+            // provider baru hidup setelah bot start, model vision seperti
+            // deepseek v4.1 salah dianggap teks murni.
+            const supportsVision = await isVisionSupportedAsync(model);
+
             // Provider fallback punya base URL & API key sendiri, jadi caller-nya
             // juga berbeda. Test bisa inject lewat ninerFallbackCaller.
             const caller = isFallbackProvider
@@ -140,8 +146,8 @@ async function callRouterChain(requestFn, options = {}) {
                 : (options.ninerCaller || callNiner);
 
             const result = await caller((client) => requestFn(
-                createModelBoundClient(client, model),
-                { provider, model, baseURL }
+                createModelBoundClient(client, model, undefined, { supportsVision }),
+                { provider, model, baseURL, supportsVision }
             ));
 
             const content = extractChoiceContent(result);
@@ -180,11 +186,15 @@ async function callRouterChain(requestFn, options = {}) {
     throw aggregate;
 }
 
-function createModelBoundClient(client, model, transformOptions = (options) => options) {
+function createModelBoundClient(client, model, transformOptions = (options) => options, options = {}) {
     // Parameter untuk mematikan thinking dipasang di sini supaya berlaku untuk
     // semua pemanggil tanpa perlu diulang di setiap call site.
     const thinkingParams = require('./thinkingControl').buildThinkingParams(model);
-    const supportsVision = isVisionSupported(model);
+    // Pemanggil yang sudah mengecek kapabilitas secara async boleh meneruskan
+    // hasilnya. Kalau tidak, jatuh ke pembacaan cache seperti sebelumnya.
+    const supportsVision = typeof options.supportsVision === 'boolean'
+        ? options.supportsVision
+        : isVisionSupported(model);
 
     const create = async (options = {}) => {
         let merged = transformOptions({ ...thinkingParams, ...options, model });

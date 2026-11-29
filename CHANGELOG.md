@@ -1,6 +1,17 @@
 # 📜 Changelog — Bot Ditos
 
 ## [Unreleased]
+### 🐛 Fixed
+- **Vision dikirim ke model chat, bukan vision manager**
+  - Deteksi kapabilitas vision di jalur gambar memakai versi sinkron yang hanya membaca cache katalog. Kalau cache masih dingin (provider baru hidup setelah bot start), model vision seperti `cmc/deepseek/deepseek-v4.1-flash` salah dideteksi sebagai teks murni karena jatuh ke pola nama yang mem-blacklist `deepseek`.
+  - Sekarang deteksi memakai jalur async yang bisa memuat katalog sendiri, dan hasilnya diteruskan lewat `boundInfo.supportsVision` ke klien model. Gambar tidak lagi dibuang ke vision manager saat model sebenarnya bisa melihat gambar.
+  - `warmModelCatalog()` di event ready kini di-await, dan deteksi sinkron memicu pengisian cache di background kalau cache masih kosong.
+
+### 🔧 Improved
+- **Weather (`d!w`, `d!weather`)**
+  - Suhu & "terasa" dibulatkan, angin pakai km/h dengan label (sepoi, sedang, segar, dst).
+  - Ditambah alasan singkat kalau "terasa" beda jauh dari suhu asli (lembap / angin).
+  - Footer menjelaskan "terasa" = perkiraan suhu di luar ruangan, bukan suhu ruangan.
 
 ## [2025-12-01] Major Feature Update
 ### ✨ Added

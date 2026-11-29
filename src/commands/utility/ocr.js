@@ -1,5 +1,6 @@
 const { EmbedBuilder } = require('discord.js');
 const { callLLMWithFallback, LLM_MODEL, getActiveChatModelInfo } = require('../../utils/llmManager');
+const { isVisionSupportedAsync } = require('../../utils/visionHelper');
 const { fetchAndProcessImage, analyzeImageWithGemini } = require('../../utils/geminiManager');
 const { OWNER_ID } = require('../../config');
 
@@ -58,7 +59,7 @@ module.exports = {
             let extractedText = null;
 
             // 1. Coba gunakan model utama jika support vision
-            if (activeModel.supportsVision) {
+            if (await isVisionSupportedAsync(activeModel.model)) {
                 try {
                     console.log(`[OCR] Menggunakan direct vision dari model chat (${activeModel.model})...`);
                     const imageInfo = await fetchAndProcessImage(attachment.url);

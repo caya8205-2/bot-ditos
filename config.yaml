@@ -1,34 +1,34 @@
 model:
-  default: z-ai/glm-5.3-flash
-  provider: zenmux
+  default: cmc/deepseek/deepseek-v4.1-flash
+  provider: 9router
 providers:
-  - name: 9router-local
+  - name: 9router
     base_url: http://127.0.0.1:20128/v1
     key_env: NINER_LOCAL_API_KEY
-  - name: 9router-office
-    base_url: https://router.nalarin.ai/v1
-    key_env: NINER_OFFICE_API_KEY
   - name: zenmux
     base_url: https://zenmux.ai/api/v1
     key_env: ZENMUX_API_KEY
   - name: groq
     base_url: https://api.groq.com/openai/v1
     key_env: GROQ_API_KEY, GROQ_API_KEY_BACKUP, GROQ_API_KEY_BACKUP_1, GROQ_API_KEY_BACKUP_2
+  - name: llama-cpp
+    base_url: https://llm.caya.my.id/v1
+    key_env: LLAMA_CPP_KEY
+  - name: openrouter
+    base_url: https://openrouter.ai/api/v1
+    key_env: OPENROUTER_KEY
 fallback_model:
-  provider: 9router-local
-  model: openrouter/minimax/minimax-m3.1-flash:free
+  provider: 9router
+  model: oc/deepseek-v4.1-flash-free
 
 # ── Provider cadangan terakhir (Groq) ───────────────────────────────────────
 groq:
   model: openai/gpt-oss-120b
 
-# ── LLM lokal (KoboldCpp / llama.cpp) ───────────────────────────────────────
-local_llm:
-  base_url: http://127.0.0.1:5001/v1
-  model: Qwen3.5-2B-Q8_0.gguf
-  timeout_ms: 120000
+# ── Budget prompt ───────────────────────────────────────────────────────────
+prompt:
+  # Batas total token prompt sebelum dipangkas (persona + memory + history).
   input_token_budget: 6000
-  cooldown_ms: 300000
 
 # ── Kontrol reasoning / thinking ────────────────────────────────────────────
 thinking:
@@ -49,7 +49,7 @@ cooldown:
 # ── Vision manager (GAMBAR & OCR) ───────────────────────────────────────────
 # provider merujuk ke salah satu name di daftar providers di atas.
 vision:
-  provider: zenmux
+  provider: 9router
   # Vision manager hanya cadangan: dipakai kalau model chat tidak bisa gambar,
   # atau saat pengiriman gambar langsung gagal. Karena itu biayanya nol selama
   # model chat tetap vision-capable.
@@ -58,7 +58,7 @@ vision:
   # Tidak tampil di halaman listing ZenMux tapi tersedia di /models.
   # Kalau model ini gagal (misal preview dicabut), ganti ke z-ai/glm-5.3-flash
   # ($0.075/M input, $0.25/M output).
-  model: dots-studio/dots3-note-prev
+  model: gemini/gemini-3.8-flash
   timeout_ms: 60000
   max_dimension: 1024
   # Di bawah jumlah token ini, gambar dianggap tidak benar-benar diproses.
@@ -69,22 +69,21 @@ vision:
 # ── Vision manager untuk VIDEO ──────────────────────────────────────────────
 # Terpisah dari vision gambar karena batas ukuran dan jalur kompresinya beda.
 vision_video:
-  provider: zenmux
+  provider: 9router
   # Provider yang membuang lampiran video, jadi model di bawahnya tidak boleh
   # dianggap video-capable apa pun kata katalognya. 9router menandai banyak
   # model `videoInput: true` padahal lampirannya tidak pernah sampai — bahkan
   # Gemini yang aslinya bisa video jadi menolak lewat 9router. Karena itu video
   # selalu diproses vision manager di bawah, bukan dikirim ke model chat.
   no_passthrough_providers:
-    - 9router-local
-    - 9router-office
+    - 9router
   #
   # Model video harus dari ZenMux. Terverifikasi bisa video (via part
   # `video_url`): z-ai/glm-4.6v, qwen/qwen3-vl-plus,
   # bytedance/doubao-seed-1.8, qwen/qwen3.8-flash, xiaomi/mimo-v2.6-flash,
   # minimax/minimax-m3.1-flash.
   # Model Cina dipilih karena lebih patuh pada system prompt berkarakter.
-  model: z-ai/glm-5.3-flash
+  model: gemini/gemini-4-hydrogen
   timeout_ms: 240000
   # Batas unduh dari Discord. Clip 30 detik biasanya ~50MB.
   download_max_bytes: 104857600
@@ -119,7 +118,6 @@ auto_chat:
     - bot
     - ai
     - gemini
-    - kobold
     - coding
     - ngoding
     - error

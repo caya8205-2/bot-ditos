@@ -15,7 +15,7 @@
 
 const { getActiveChatModelInfo } = require('./llmManager');
 const { fetchAndProcessImage, describeImage } = require('./visionManager');
-const { isVideoSupported } = require('./visionHelper');
+const { isVisionSupportedAsync, isVideoSupportedAsync } = require('./visionHelper');
 
 // Batas gambar yang dikirim ke model per satu trigger auto-chat.
 const MAX_IMAGES_PER_PROMPT = 3;
@@ -86,7 +86,10 @@ async function processImageAttachment(attachment) {
 
     const activeModel = getActiveChatModelInfo();
 
-    if (activeModel.supportsVision) {
+    // Cek kapabilitas secara async: versi sinkron hanya membaca cache katalog,
+    // dan kalau cache masih dingin model vision seperti deepseek v4.1 salah
+    // dianggap teks murni sehingga gambarnya terbuang ke vision manager.
+    if (await isVisionSupportedAsync(activeModel.model)) {
         try {
             const processed = await fetchAndProcessImage(key);
             const result = { dataUrl: processed.dataUrl, description: null };
@@ -202,7 +205,7 @@ async function processVideoAttachment(attachment, modelName) {
     if (videoCache.has(url)) return videoCache.get(url);
 
     // Jalur 1: model utama sudah bisa video, kirim langsung.
-    if (isVideoSupported(modelName)) {
+    if (await isVideoSupportedAsync(modelName)) {
         try {
             const videoVision = require('./videoVisionManager');
             const video = await videoVision.fetchVideoAsDataUrl(url);

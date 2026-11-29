@@ -370,9 +370,11 @@ async function generateAutoReply(message, textContent) {
 
             const completion = await callLLMWithFallback(async (client, boundInfo) => {
                 const boundModel = boundInfo?.model;
-                const boundSupportsVision = boundModel
-                    ? isVisionSupported(boundModel)
-                    : getActiveChatModelInfo().supportsVision;
+                // Router sudah mengecek kapabilitas secara async; pakai hasil itu
+                // supaya gambar tidak hilang saat cache katalog masih dingin.
+                const boundSupportsVision = typeof boundInfo?.supportsVision === 'boolean'
+                    ? boundInfo.supportsVision
+                    : (boundModel ? isVisionSupported(boundModel) : getActiveChatModelInfo().supportsVision);
 
                 const safeVideoParts = videoParts.filter(
                     (p) => p.type !== 'file' && p.type !== 'video_url'

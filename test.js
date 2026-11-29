@@ -325,6 +325,99 @@ async function testAll() {
         console.log(' -> PASS: deteksi attachment video benar');
     }
 
+    console.log('\n[TEST] Checking vision detection is async-safe when catalog cache is cold...');
+    {
+        // Bug: deteksi vision di jalur gambar memakai versi sinkron yang hanya
+        // membaca cache katalog. Kalau provider baru hidup setelah bot start
+        // (cache dingin), model vision seperti deepseek v4.1 jatuh ke pola nama
+        // yang mem-blacklist "deepseek", sehingga gambarnya terbuang ke vision
+        // manager. Versi async harus memuat katalog sendiri.
+        const cat = require('./src/utils/modelCatalog');
+        const bc = require('./src/utils/botConfig');
+
+        const visionModel = 'cmc/deepseek/deepseek-v4.1-flash';
+        const provider = bc.getActiveProvider();
+
+        // Pola nama inilah jebakannya: "deepseek" tanpa "vl" sengaja dianggap
+        // bukan vision. Deteksi tidak boleh bergantung pada pola ini ketika
+        // katalog sebenarnya menyediakan jawabannya.
+        assert.strictEqual(
+            cat.isVisionSupportedFallback(visionModel),
+            false,
+            'pola nama memang menganggap deepseek bukan vision (sumber bug)'
+        );
+
+        if (provider && /:20128\b/.test(provider.base_url)) {
+            assert.strictEqual(
+                await cat.isVisionSupportedAsync(visionModel),
+                true,
+                'deteksi async harus memuat katalog dan menemukan model vision'
+            );
+            assert.strictEqual(
+                cat.isVisionSupportedSync(visionModel),
+                true,
+                'cache katalog harus terisi setelah deteksi async'
+            );
+            console.log(' -> PASS: model vision tidak lagi salah dideteksi lewat pola nama');
+        } else {
+            console.log(' -> SKIP: provider aktif bukan 9router');
+        }
+
+        // Router harus meneruskan hasil deteksi async lewat boundInfo, supaya
+        // pemanggil tidak perlu mengulang cek sinkron yang bisa keliru.
+        const llm = require('./src/utils/llmManager');
+        const active = llm.getActiveChatModelInfo();
+        let seen = null;
+        await llm.callLLMWithFallback(async (client, boundInfo) => {
+            seen = boundInfo;
+            return { choices: [{ message: { content: 'ok' } }] };
+        }, {
+            ninerCaller: async (fn) => fn({
+                chat: { completions: { create: async () => ({ choices: [{ message: { content: 'ok' } }] }) } },
+            }),
+        });
+        assert.strictEqual(seen.model, active.model, 'boundInfo.model harus model yang melayani');
+        assert.strictEqual(
+            seen.supportsVision,
+            await cat.isVisionSupportedAsync(active.model),
+            'boundInfo.supportsVision harus hasil deteksi async'
+        );
+        console.log(' -> PASS: router meneruskan kapabilitas vision hasil async');
+    }
+
+    console.log('\n[TEST] Checking bound client keeps image parts for vision models...');
+    {
+        const llm = require('./src/utils/llmManager');
+        const imagePart = { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } };
+
+        const run = async (options) => {
+            let captured = null;
+            const fake = {
+                chat: { completions: { create: async (opts) => { captured = opts; return { choices: [{ message: { content: 'ok' } }] }; } } },
+            };
+            const bound = options === undefined
+                ? llm.createModelBoundClient(fake, 'openai/gpt-oss-120b')
+                : llm.createModelBoundClient(fake, 'openai/gpt-oss-120b', undefined, options);
+            await bound.chat.completions.create({
+                messages: [{ role: 'user', content: [{ type: 'text', text: 'halo' }, imagePart] }],
+            });
+            return captured.messages[0].content;
+        };
+
+        const visionContent = await run({ supportsVision: true });
+        assert.ok(Array.isArray(visionContent), 'model vision harus menerima image part utuh');
+        assert.strictEqual(visionContent.filter((p) => p.type === 'image_url').length, 1,
+            'image_url tidak boleh dibuang untuk model vision');
+
+        const textContent = await run({ supportsVision: false });
+        assert.strictEqual(typeof textContent, 'string', 'model non-vision harus diratakan jadi string');
+
+        const defaultContent = await run(undefined);
+        assert.strictEqual(typeof defaultContent, 'string',
+            'tanpa override, model non-vision tetap diratakan seperti sebelumnya');
+        console.log(' -> PASS: image part dipertahankan hanya untuk model vision');
+    }
+
     console.log('\n[TEST] Checking video compression settings...');
     {
         const vv = require('./src/utils/videoVisionManager');
