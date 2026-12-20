@@ -19,7 +19,21 @@ use crate::llm::thinking::is_thinking_unavoidable;
 use crate::logger::format_id_datetime_now;
 use crate::state::{AppState, BotActivity, PendingBurst};
 
-pub fn should_bot_reply(state: &AppState, msg: &Message, text_content: &str) -> bool {
+fn channel_label(
+    ctx: &Context,
+    guild_id: Option<serenity::all::GuildId>,
+    channel_id: ChannelId,
+) -> String {
+    guild_id
+        .and_then(|gid| {
+            ctx.cache
+                .guild(gid)
+                .and_then(|g| g.channels.get(&channel_id).map(|c| c.name.clone()))
+        })
+        .unwrap_or_else(|| channel_id.get().to_string())
+}
+
+pub fn should_bot_reply(ctx: &Context, state: &AppState, msg: &Message, text_content: &str) -> bool {
     let cfg = state.auto_chat_config.read().unwrap().clone();
     if !cfg.enabled {
         return false;
@@ -32,7 +46,9 @@ pub fn should_bot_reply(state: &AppState, msg: &Message, text_content: &str) -> 
     if msg.author.bot {
         return false;
     }
+    let ch_label = channel_label(ctx, msg.guild_id, channel_id);
     if state.auto_chat_in_flight.contains(&channel_id) {
+        println!("[AutoChat] [{ch_label}] Skip: masih generate balasan sebelumnya");
         return false;
     }
     let now = now_ms();
@@ -42,6 +58,8 @@ pub fn should_bot_reply(state: &AppState, msg: &Message, text_content: &str) -> 
         .map(|v| v.clone())
         .unwrap_or_default();
     if activity.last_message > 0 && (now - activity.last_message) < cfg.reply_cooldown_ms as i64 {
+        let remaining = ((cfg.reply_cooldown_ms as i64 - (now - activity.last_message)) + 999) / 1000;
+        println!("[AutoChat] [{ch_label}] Skip: cooldown aktif ({remaining}s tersisa)");
         return false;
     }
 
@@ -51,12 +69,19 @@ pub fn should_bot_reply(state: &AppState, msg: &Message, text_content: &str) -> 
     }
 
     let content_lower = text_content.to_lowercase();
-    let has_trigger = cfg
+    let matched_triggers: Vec<&str> = cfg
         .trigger_keywords
         .iter()
-        .any(|kw| content_lower.contains(&kw.to_lowercase()));
+        .filter(|kw| content_lower.contains(&kw.to_lowercase()))
+        .map(String::as_str)
+        .collect();
+    let has_trigger = !matched_triggers.is_empty();
 
     if !has_trigger && activity.message_count < cfg.min_messages_between_replies {
+        println!(
+            "[AutoChat] [{ch_label}] Skip: pesan baru {}/{} (belum ada trigger/mention)",
+            activity.message_count, cfg.min_messages_between_replies
+        );
         return false;
     }
 
@@ -95,12 +120,24 @@ pub fn should_bot_reply(state: &AppState, msg: &Message, text_content: &str) -> 
 
     let mut tone_inputs: Vec<&str> = recent.iter().map(|m| m.content.as_str()).collect();
     tone_inputs.push(content_lower.as_str());
-    if detect_conversation_tone(&tone_inputs) == "serious" {
+    let tone = detect_conversation_tone(&tone_inputs);
+    if tone == "serious" {
         chance = (chance * 0.2).max(2.0);
     }
 
     let roll: f64 = rand::thread_rng().gen_range(0.0..100.0);
-    roll < chance
+    let will_reply = roll < chance;
+    let triggers_str = if has_trigger {
+        matched_triggers.join(", ")
+    } else {
+        "none".to_string()
+    };
+    println!(
+        "[AutoChat] [{ch_label}] MsgCount: {} | Triggers: {triggers_str} | Tone: {tone} | Chance: {chance:.1}% | Roll: {roll:.1}% | Reply: {}",
+        activity.message_count,
+        if will_reply { "YES" } else { "NO" }
+    );
+    will_reply
 }
 
 pub fn schedule_auto_reply(
@@ -132,6 +169,8 @@ pub fn schedule_auto_reply(
         state_task.pending_burst.remove(&channel_id);
 
         if !state_task.auto_chat_in_flight.insert(channel_id) {
+            let ch_label = channel_label(&ctx_task, latest_msg.guild_id, channel_id);
+            println!("[AutoChat] [{ch_label}] Skip burst: channel masih in-flight");
             return;
         }
         state_task.bot_activity.insert(
@@ -145,9 +184,14 @@ pub fn schedule_auto_reply(
         let merged = merged_texts.join("\n").trim().to_string();
         match generate_auto_reply(&ctx_task, &state_task, &latest_msg, &merged).await {
             Some(reply) => {
-                if latest_msg.channel_id.say(&ctx_task.http, &reply).await.is_ok() {
-                    let bot_name = state_task.bot_username.read().unwrap().clone();
-                    save_to_channel_history(&state_task, channel_id, reply, bot_name, "assistant", None);
+                match latest_msg.channel_id.say(&ctx_task.http, &reply).await {
+                    Ok(_) => {
+                        let bot_name = state_task.bot_username.read().unwrap().clone();
+                        save_to_channel_history(&state_task, channel_id, reply, bot_name, "assistant", None);
+                    }
+                    Err(e) => {
+                        eprintln!("[AutoChat] Gagal kirim auto-reply: {e}");
+                    }
                 }
             }
             None => {
@@ -271,7 +315,24 @@ pub async fn generate_auto_reply(
         }
     }
     let active_model = state.llm.get_active_chat_model_info().model;
+    if !img_entries.is_empty() {
+        println!(
+            "[AutoChat] Menyertakan {} gambar ke prompt (model: {active_model})",
+            img_entries.len()
+        );
+    }
     let vid_entries = build_video_context(state, &vid_cands, &active_model).await;
+    if !vid_entries.is_empty() {
+        let modes = vid_entries
+            .iter()
+            .map(|v| v.inner.mode)
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "[AutoChat] Menyertakan {} video (mode: {modes})",
+            vid_entries.len()
+        );
+    }
     let vid_parts = render_video_parts(&vid_entries);
 
     let mut media_descs = Vec::new();
@@ -312,7 +373,7 @@ Obrolan terakhir di channel:\n{context_prompt}",
         msg.author.name
     );
 
-    let completion = state
+    let completion = match state
         .llm
         .call_with_fallback(|bound| {
             let mut media_parts = Vec::new();
@@ -351,13 +412,21 @@ Obrolan terakhir di channel:\n{context_prompt}",
             })
         })
         .await
-        .ok()?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[AutoChat] Error: {e}");
+            return None;
+        }
+    };
 
     let raw_reply = completion.content?;
     let emojis = guild_emojis_snapshot(ctx, msg.guild_id);
     let (reaction, clean) = extract_reaction_and_clean_reply(&raw_reply, &emojis);
     if let Some(r) = reaction {
-        let _ = msg.react(&ctx.http, r).await;
+        if let Err(e) = msg.react(&ctx.http, r).await {
+            eprintln!("[AutoChat] Gagal react: {e}");
+        }
     }
     if clean.chars().count() >= 2 {
         Some(clean)
@@ -460,7 +529,11 @@ Context obrolan terakhir:\n{context_prompt}"
             fallbacks[rand::thread_rng().gen_range(0..fallbacks.len())].to_string()
         });
 
-    let _ = ch_id.say(&ctx.http, &text).await;
+    let ch_label = channel_label(ctx, None, ch_id);
+    match ch_id.say(&ctx.http, &text).await {
+        Ok(_) => println!("[IdleChat] Sent message to {ch_label}"),
+        Err(e) => eprintln!("[IdleChat] Error: {e}"),
+    }
     state.bot_activity.insert(
         ch_id,
         BotActivity {

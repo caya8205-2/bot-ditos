@@ -1,6 +1,6 @@
 use std::io::{ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -11,12 +11,25 @@ use librespot::playback::config::{Bitrate, PlayerConfig};
 use librespot::playback::convert::Converter;
 use librespot::playback::decoder::AudioPacket;
 use librespot::playback::mixer::NoOpVolume;
-use librespot::playback::player::Player;
+use librespot::playback::player::{Player, PlayerEvent};
 use regex::Regex;
 use serde::Deserialize;
 use songbird::input::{Input, RawAdapter};
 use symphonia::core::io::MediaSource;
 use tokio::sync::{Mutex, RwLock};
+use tokio::task::AbortHandle;
+
+const SPOTIFY_PREBUFFER_BYTES: usize = 44_100 * 2 * 4;
+const SPOTIFY_PREBUFFER_TIMEOUT_MS: u64 = 5_000;
+const SPOTIFY_CHANNEL_CAPACITY: usize = 512;
+const SPOTIFY_READ_TIMEOUT: Duration = Duration::from_millis(8);
+const SPOTIFY_SILENCE_FRAME_BYTES: usize = 44_100 / 50 * 2 * 4;
+
+fn notify_prebuf(cell: &std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>) {
+    if let Some(tx) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = tx.send(());
+    }
+}
 
 use crate::db::now_ms;
 
@@ -77,20 +90,29 @@ pub fn resolve_cache_dir() -> PathBuf {
 }
 
 struct F32ChannelSink {
-    tx: SyncSender<Vec<u8>>,
+    tx: Option<SyncSender<Option<Vec<u8>>>>,
+    written_bytes: usize,
+    prebuf_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl Sink for F32ChannelSink {
+    fn stop(&mut self) -> SinkResult<()> {
+        self.tx = None;
+        notify_prebuf(&self.prebuf_tx);
+        Ok(())
+    }
+
     fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
-        match packet {
+        let Some(ref tx) = self.tx else {
+            return Err(SinkError::OnWrite("sink stopped".into()));
+        };
+        let bytes = match packet {
             AudioPacket::Samples(samples) => {
                 let mut bytes = Vec::with_capacity(samples.len() * 4);
                 for s in samples {
                     bytes.extend_from_slice(&(s as f32).to_le_bytes());
                 }
-                self.tx
-                    .send(bytes)
-                    .map_err(|e| SinkError::OnWrite(e.to_string()))
+                bytes
             }
             AudioPacket::Raw(raw) => {
                 // Convert s16le bytes into interleaved f32le for Songbird's RawAdapter.
@@ -99,38 +121,62 @@ impl Sink for F32ChannelSink {
                     let v = i16::from_le_bytes([pair[0], pair[1]]) as f32 / i16::MAX as f32;
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
-                self.tx
-                    .send(bytes)
-                    .map_err(|e| SinkError::OnWrite(e.to_string()))
+                bytes
             }
+        };
+        let n = bytes.len();
+        tx.send(Some(bytes))
+            .map_err(|e| SinkError::OnWrite(e.to_string()))?;
+        self.written_bytes += n;
+        if self.written_bytes >= SPOTIFY_PREBUFFER_BYTES {
+            notify_prebuf(&self.prebuf_tx);
         }
+        Ok(())
     }
 }
 
 struct ChannelMediaSource {
-    rx: std::sync::Mutex<Receiver<Vec<u8>>>,
+    rx: std::sync::Mutex<Receiver<Option<Vec<u8>>>>,
     buf: Vec<u8>,
     pos: usize,
-    _player: Arc<Player>,
+    eof: bool,
+    _player: Option<Arc<Player>>,
+    _watcher: Option<AbortHandle>,
 }
 
 impl Read for ChannelMediaSource {
     fn read(&mut self, out: &mut [u8]) -> IoResult<usize> {
+        if self.eof {
+            return Ok(0);
+        }
         while self.pos >= self.buf.len() {
             let chunk = self
                 .rx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .recv();
+                .recv_timeout(SPOTIFY_READ_TIMEOUT);
             match chunk {
-                Ok(chunk) => {
+                Ok(Some(chunk)) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.buf = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Emit 8-byte-aligned silence so Songbird's mixer deadline never falls behind.
+                    let n = if out.len() >= 8 {
+                        out.len().min(SPOTIFY_SILENCE_FRAME_BYTES) & !7
+                    } else {
+                        out.len()
+                    };
+                    out[..n].fill(0);
+                    return Ok(n);
+                }
             }
         }
         let avail = &self.buf[self.pos..];
@@ -158,7 +204,12 @@ impl MediaSource for ChannelMediaSource {
 
 impl Drop for ChannelMediaSource {
     fn drop(&mut self) {
-        self._player.stop();
+        if let Some(h) = self._watcher.take() {
+            h.abort();
+        }
+        if let Some(p) = self._player.take() {
+            p.stop();
+        }
     }
 }
 
@@ -244,7 +295,12 @@ impl SpotifyService {
         let track_id = spotstream::parse_track_id(track_input)?;
         let session = self.ensure_session().await?;
 
-        let (tx, rx) = sync_channel::<Vec<u8>>(64);
+        let (tx, rx) = sync_channel::<Option<Vec<u8>>>(SPOTIFY_CHANNEL_CAPACITY);
+        let tx_eof = tx.clone();
+        let (prebuf_tx, prebuf_rx) = tokio::sync::oneshot::channel::<()>();
+        let prebuf_cell = Arc::new(std::sync::Mutex::new(Some(prebuf_tx)));
+        let prebuf_sink = Arc::clone(&prebuf_cell);
+        let prebuf_watch = Arc::clone(&prebuf_cell);
         let player_config = PlayerConfig {
             bitrate: Bitrate::Bitrate320,
             gapless: false,
@@ -252,16 +308,59 @@ impl SpotifyService {
         };
 
         let player = Player::new(player_config, session, Box::new(NoOpVolume), move || {
-            Box::new(F32ChannelSink { tx })
+            Box::new(F32ChannelSink {
+                tx: Some(tx),
+                written_bytes: 0,
+                prebuf_tx: prebuf_sink,
+            })
         });
+        let mut events = player.get_player_event_channel();
         let uri = SpotifyUri::Track { id: track_id };
         player.load(uri, true, start_ms);
+
+        // librespot keeps the sink alive on EndOfTrack, so watch player events and send explicit EOF.
+        let player_watch = Arc::clone(&player);
+        let watcher = tokio::spawn(async move {
+            let mut playback_started = false;
+            loop {
+                let ev = if !playback_started {
+                    match tokio::time::timeout(Duration::from_secs(15), events.recv()).await {
+                        Ok(Some(ev)) => ev,
+                        Ok(None) | Err(_) => break,
+                    }
+                } else {
+                    match events.recv().await {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
+                match ev {
+                    PlayerEvent::Playing { .. } => {
+                        playback_started = true;
+                    }
+                    PlayerEvent::EndOfTrack { .. }
+                    | PlayerEvent::Stopped { .. }
+                    | PlayerEvent::Unavailable { .. } => break,
+                    _ => {}
+                }
+            }
+            notify_prebuf(&prebuf_watch);
+            player_watch.stop();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = tx_eof.send(None);
+            })
+            .await;
+        });
+
+        let _ = tokio::time::timeout(Duration::from_millis(SPOTIFY_PREBUFFER_TIMEOUT_MS), prebuf_rx).await;
 
         let source = ChannelMediaSource {
             rx: std::sync::Mutex::new(rx),
             buf: Vec::new(),
             pos: 0,
-            _player: Arc::clone(&player),
+            eof: false,
+            _player: Some(Arc::clone(&player)),
+            _watcher: Some(watcher.abort_handle()),
         };
         let raw = RawAdapter::new(source, 44_100, 2);
         Ok((Input::from(raw), player))
@@ -467,5 +566,56 @@ mod tests {
         let pl = parse_spotify_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M").unwrap();
         assert_eq!(pl.kind, SpotifyResourceKind::Playlist);
         assert_eq!(pl.id, "37i9dQZF1DXcBWIGoYBM5M");
+    }
+
+    #[test]
+    fn channel_media_source_drains_then_eof_on_none_while_sender_alive() {
+        let (tx, rx) = sync_channel(4);
+        let _keep_alive = tx.clone();
+        tx.send(Some(vec![1, 2, 3])).unwrap();
+        tx.send(Some(vec![])).unwrap();
+        tx.send(Some(vec![4, 5])).unwrap();
+        tx.send(None).unwrap();
+
+        let mut src = ChannelMediaSource {
+            rx: std::sync::Mutex::new(rx),
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+            _player: None,
+            _watcher: None,
+        };
+        let mut out = [0u8; 4];
+        assert_eq!(src.read(&mut out).unwrap(), 3);
+        assert_eq!(&out[..3], &[1, 2, 3]);
+        assert_eq!(src.read(&mut out).unwrap(), 2);
+        assert_eq!(&out[..2], &[4, 5]);
+        assert_eq!(src.read(&mut out).unwrap(), 0);
+        // Subsequent reads stay at EOF without blocking even though sender is alive.
+        assert_eq!(src.read(&mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn channel_media_source_emits_aligned_silence_on_underrun_timeout() {
+        let (tx, rx) = sync_channel(4);
+        let mut src = ChannelMediaSource {
+            rx: std::sync::Mutex::new(rx),
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+            _player: None,
+            _watcher: None,
+        };
+
+        let mut out = vec![0xAAu8; 8192];
+        let n = src.read(&mut out).unwrap();
+        assert_eq!(n, SPOTIFY_SILENCE_FRAME_BYTES);
+        assert_eq!(n % 8, 0);
+        assert!(out[..n].iter().all(|&b| b == 0));
+
+        tx.send(Some(vec![7, 8, 9, 10])).unwrap();
+        let n2 = src.read(&mut out).unwrap();
+        assert_eq!(n2, 4);
+        assert_eq!(&out[..4], &[7, 8, 9, 10]);
     }
 }

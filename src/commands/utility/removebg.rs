@@ -41,7 +41,7 @@ pub async fn execute(ctx: &Context, state: &AppState, msg: &Message) -> anyhow::
         return Ok(());
     }
 
-    let mut status = msg.reply(&ctx.http, "Sedang menghapus background…").await?;
+    let mut status = msg.reply(&ctx.http, "Tunggu bentar ya…").await?;
     let bytes = match state.http.get(&att.url).send().await {
         Ok(r) if r.status().is_success() => match r.bytes().await {
             Ok(b) if b.len() <= MAX_IMAGE_BYTES => b.to_vec(),
@@ -71,7 +71,7 @@ pub async fn execute(ctx: &Context, state: &AppState, msg: &Message) -> anyhow::
                 .edit(
                     &ctx.http,
                     EditMessage::new()
-                        .content("Selesai—background sudah dihapus.")
+                        .content("Done bos.")
                         .new_attachment(file),
                 )
                 .await;

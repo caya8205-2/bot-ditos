@@ -15,7 +15,9 @@ use serde_json::json;
 use tokio::process::Command;
 
 use crate::config::ConfigStore;
-use crate::llm::client::chat_completions;
+use crate::llm::catalog::ModelCatalog;
+use crate::llm::client::{chat_completions, ChatCompletionResult, LlmHttpError};
+use crate::llm::thinking::{build_thinking_params, is_thinking_param_rejection};
 
 const DEFAULT_FRAME_COUNT: usize = 4;
 const GRID_COLUMNS: u32 = 2;
@@ -25,6 +27,7 @@ const FRAME_MAX_DIM: u32 = 640;
 pub struct EncodedVideo {
     pub data_url: String,
     pub mime_type: String,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -36,14 +39,20 @@ pub struct FrameGrid {
 pub struct VideoVisionManager {
     http: reqwest::Client,
     config: Arc<RwLock<ConfigStore>>,
+    catalog: Arc<ModelCatalog>,
     unsupported_models: DashSet<String>,
 }
 
 impl VideoVisionManager {
-    pub fn new(http: reqwest::Client, config: Arc<RwLock<ConfigStore>>) -> Self {
+    pub fn new(
+        http: reqwest::Client,
+        config: Arc<RwLock<ConfigStore>>,
+        catalog: Arc<ModelCatalog>,
+    ) -> Self {
         Self {
             http,
             config,
+            catalog,
             unsupported_models: DashSet::new(),
         }
     }
@@ -90,18 +99,67 @@ impl VideoVisionManager {
             anyhow::bail!("Video terlalu besar untuk diunduh ({} bytes > {download_max})", original.len());
         }
 
+        let orig_mb = original.len() as f64 / 1_048_576.0;
         if original.len() <= target_bytes {
+            println!(
+                "[VisionVideo] Video diunduh: {orig_mb:.2}MB ({content_type}), langsung kirim tanpa kompresi."
+            );
             return Ok(EncodedVideo {
                 data_url: format!("data:{content_type};base64,{}", BASE64.encode(&original)),
                 mime_type: content_type,
+                bytes: original.len(),
             });
         }
 
+        println!(
+            "[VisionVideo] Video diunduh: {orig_mb:.2}MB (> target {:.1}MB), mengompres...",
+            target_bytes as f64 / 1_048_576.0
+        );
         let compressed = compress_video(&original, target_bytes, max_duration, max_height).await?;
+        let comp_bytes = compressed.len();
+        println!(
+            "[VisionVideo] Dikompres {orig_mb:.2}MB -> {:.2}MB",
+            comp_bytes as f64 / 1_048_576.0
+        );
         Ok(EncodedVideo {
             data_url: format!("data:video/mp4;base64,{}", BASE64.encode(&compressed)),
             mime_type: "video/mp4".into(),
+            bytes: comp_bytes,
         })
+    }
+
+    async fn chat_with_thinking(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        mut payload: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<ChatCompletionResult, LlmHttpError> {
+        let thinking = {
+            let cfg = self.config.read().unwrap();
+            build_thinking_params(&self.catalog, &cfg, model, None)
+        };
+        let has_thinking = !thinking.is_empty();
+        if has_thinking {
+            if let Some(obj) = payload.as_object_mut() {
+                for (k, v) in &thinking {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        match chat_completions(&self.http, base_url, api_key, &payload, timeout_ms).await {
+            Ok(res) => Ok(res),
+            Err(e) if has_thinking && is_thinking_param_rejection(&e) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    for k in thinking.keys() {
+                        obj.remove(k);
+                    }
+                }
+                chat_completions(&self.http, base_url, api_key, &payload, timeout_ms).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn analyze_video(&self, video_url: &str, filename: &str) -> Option<String> {
@@ -121,9 +179,13 @@ impl VideoVisionManager {
             )
         };
         if self.unsupported_models.contains(&model) {
+            println!(
+                "[VisionVideo] Skip {model} (ditandai tidak mendukung video, pakai jalur grid frame)."
+            );
             return None;
         }
 
+        println!("[VisionVideo] Memproses video dengan {model}...");
         let video = match self.fetch_video_as_data_url(video_url).await {
             Ok(v) => v,
             Err(e) => {
@@ -134,11 +196,17 @@ impl VideoVisionManager {
 
         let prompt = "Deskripsikan isi video ini secara detail tapi ringkas, dalam bahasa Indonesia. Sebutkan apa yang terjadi, urutan kejadian penting, objek/orang yang muncul, dan teks yang terlihat di layar (jika ada). Fokus ke hal yang penting saja.";
         let parts = [
-            json!({"type": "video_url", "video_url": {"url": video.data_url}}),
-            json!({"type": "file", "file": {"filename": filename, "file_data": video.data_url}}),
+            (
+                "video_url",
+                json!({"type": "video_url", "video_url": {"url": video.data_url}}),
+            ),
+            (
+                "file",
+                json!({"type": "file", "file": {"filename": filename, "file_data": video.data_url}}),
+            ),
         ];
 
-        for part in parts {
+        for (label, part) in parts {
             let payload = json!({
                 "model": model,
                 "messages": [{
@@ -150,30 +218,61 @@ impl VideoVisionManager {
                 }],
                 "max_tokens": 2000
             });
-            match chat_completions(&self.http, &base_url, &api_key, &payload, timeout_ms).await {
+            match self
+                .chat_with_thinking(&base_url, &api_key, &model, payload, timeout_ms)
+                .await
+            {
                 Ok(res) => {
+                    println!("[VisionVideo] Diterima via format \"{label}\"");
                     let text = res.content.unwrap_or_default().trim().to_string();
-                    if text.is_empty() || res.prompt_tokens < min_prompt_tokens || looks_like_video_refusal(&text) {
+                    if res.prompt_tokens < min_prompt_tokens {
                         self.unsupported_models.insert(model.clone());
                         eprintln!(
-                            "[VisionVideo] Model {model} tidak benar-benar memproses video (tokens={}, refusal={}).",
-                            res.prompt_tokens,
-                            looks_like_video_refusal(&text)
+                            "[VisionVideo] Video tidak ikut diproses oleh {model}: prompt_tokens={} (min={min_prompt_tokens}).",
+                            res.prompt_tokens
                         );
                         return None;
                     }
+                    if looks_like_video_refusal(&text) {
+                        self.unsupported_models.insert(model.clone());
+                        eprintln!("[VisionVideo] Model {model} menolak memproses video.");
+                        return None;
+                    }
+                    if text.is_empty() {
+                        // Do not blacklist: video tokens were processed, likely exhausted output/reasoning budget.
+                        eprintln!(
+                            "[VisionVideo] Respons kosong dari {model} (finish={:?}, prompt_tokens={}).",
+                            res.finish_reason, res.prompt_tokens
+                        );
+                        return None;
+                    }
+                    println!(
+                        "[VisionVideo] Selesai ({:.2}MB) -> {} karakter (prompt_tokens={})",
+                        video.bytes as f64 / 1_048_576.0,
+                        text.len(),
+                        res.prompt_tokens
+                    );
                     return Some(text);
                 }
                 Err(e) => {
                     let msg = e.to_string().to_lowercase();
-                    eprintln!("[VisionVideo] Format ditolak model {model}: {msg}");
-                    let is_format = msg.contains("invalid input")
-                        || msg.contains("unsupported")
-                        || msg.contains("not support");
-                    let is_rate = msg.contains("rate limit") || msg.contains("quota") || msg.contains("balance");
-                    if is_format && !is_rate {
+                    let is_rate = e.is_rate_limit()
+                        || msg.contains("rate limit")
+                        || msg.contains("quota")
+                        || msg.contains("balance");
+                    let is_format = !is_rate
+                        && (msg.contains("invalid input")
+                            || msg.contains("unsupported")
+                            || msg.contains("not support")
+                            || msg.contains("video_url")
+                            || msg.contains("file_data"));
+                    if is_format {
+                        eprintln!("[VisionVideo] Format \"{label}\" ditolak {model}: {e}");
                         continue;
                     }
+                    // Transient error (429/5xx/timeout): do not mark model unsupported.
+                    eprintln!("[VisionVideo] Gagal ({model}): {e}");
+                    return None;
                 }
             }
         }
@@ -191,6 +290,7 @@ impl VideoVisionManager {
             let m = cfg.get_target_value("vision_video").0.unwrap_or_default();
             (b, k, m, cfg.data.vision_video.timeout_ms)
         };
+        println!("[VisionVideo] Menganalisis grid frame dengan {model}...");
         let payload = json!({
             "model": model,
             "messages": [{
@@ -202,11 +302,22 @@ impl VideoVisionManager {
             }],
             "max_tokens": 2000
         });
-        let res = chat_completions(&self.http, &base_url, &api_key, &payload, timeout_ms)
+        let res = match self
+            .chat_with_thinking(&base_url, &api_key, &model, payload, timeout_ms)
             .await
-            .ok()?;
-        let text = res.content?.trim().to_string();
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[VisionVideo] Gagal analisis grid frame ({model}): {e}");
+                return None;
+            }
+        };
+        let text = res.content.unwrap_or_default().trim().to_string();
         if text.is_empty() {
+            eprintln!(
+                "[VisionVideo] Respons grid frame kosong dari {model} (finish={:?}, prompt_tokens={}).",
+                res.finish_reason, res.prompt_tokens
+            );
             None
         } else {
             Some(text)
@@ -239,6 +350,13 @@ impl VideoVisionManager {
         }
 
         let (duration, _) = probe_media(&input_path).await;
+        let dur_label = duration
+            .map(|d| format!("{d:.1}s"))
+            .unwrap_or_else(|| "unknown".into());
+        println!(
+            "[VisionVideo] Fallback ekstraksi {DEFAULT_FRAME_COUNT} frame (ukuran: {:.2}MB, durasi: {dur_label})...",
+            bytes.len() as f64 / 1_048_576.0
+        );
         let mut timestamps = Vec::new();
         if let Some(dur) = duration.filter(|&d| d > 0.5) {
             for i in 0..DEFAULT_FRAME_COUNT {
@@ -284,10 +402,14 @@ impl VideoVisionManager {
             return None;
         }
 
-        tokio::task::spawn_blocking(move || compose_frame_grid(frame_bytes))
+        let grid = tokio::task::spawn_blocking(move || compose_frame_grid(frame_bytes))
             .await
             .ok()
-            .flatten()
+            .flatten();
+        if let Some(ref g) = grid {
+            println!("[VisionVideo] Grid {} frame siap.", g.frames);
+        }
+        grid
     }
 }
 
@@ -340,6 +462,10 @@ async fn compress_video(
     tokio::fs::write(&input_path, input).await?;
 
     let (duration, has_audio) = probe_media(&input_path).await;
+    let dur_label = duration
+        .map(|d| format!("{d:.1}"))
+        .unwrap_or_else(|| "unknown".into());
+    println!("[VisionVideo] Probe: durasi={dur_label}s, audio={has_audio}");
     let effective_dur = duration.map(|d| d.min(max_duration_s)).unwrap_or(max_duration_s).max(1.0);
     let audio_bps: u64 = 48 * 1024;
     let raw_video_bps = ((target_bytes as f64 * 0.85 * 8.0) / effective_dur) - audio_bps as f64;
@@ -392,15 +518,25 @@ async fn compress_video(
             out_path.to_string_lossy().to_string(),
         ]);
 
-        if run_ffmpeg(&ffmpeg, &args, 180_000).await.is_ok() {
-            if let Ok(buf) = tokio::fs::read(&out_path).await {
-                if buf.len() <= target_bytes {
-                    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-                    return Ok(buf);
+        match run_ffmpeg(&ffmpeg, &args, 180_000).await {
+            Ok(()) => {
+                if let Ok(buf) = tokio::fs::read(&out_path).await {
+                    if buf.len() <= target_bytes {
+                        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                        return Ok(buf);
+                    }
+                    println!(
+                        "[VisionVideo] Percobaan {height}p@{}k = {:.2}MB, masih di atas target.",
+                        bps / 1024,
+                        buf.len() as f64 / 1_048_576.0
+                    );
+                    if best.as_ref().is_none_or(|b| buf.len() < b.len()) {
+                        best = Some(buf);
+                    }
                 }
-                if best.as_ref().is_none_or(|b| buf.len() < b.len()) {
-                    best = Some(buf);
-                }
+            }
+            Err(e) => {
+                eprintln!("[VisionVideo] Percobaan {height}p gagal: {e}");
             }
         }
     }

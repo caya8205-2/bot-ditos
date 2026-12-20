@@ -118,7 +118,11 @@ impl AppState {
             Arc::clone(&config),
             Arc::clone(&llm.catalog),
         ));
-        let video_vision = Arc::new(VideoVisionManager::new(http.clone(), Arc::clone(&config)));
+        let video_vision = Arc::new(VideoVisionManager::new(
+            http.clone(),
+            Arc::clone(&config),
+            Arc::clone(&llm.catalog),
+        ));
         let music = Arc::new(MusicService::new(http.clone(), db.clone()));
         let removebg = Arc::new(RemoveBgService::new(http.clone()));
 

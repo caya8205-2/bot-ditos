@@ -177,7 +177,7 @@ pub async fn handle(ctx: Context, state: Arc<AppState>, msg: Message) {
         return;
     }
 
-    if should_bot_reply(&state, &msg, &clean_content) {
+    if should_bot_reply(&ctx, &state, &msg, &clean_content) {
         schedule_auto_reply(ctx, state, msg, clean_content);
     }
 }

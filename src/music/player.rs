@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind as IoErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::mpsc::{sync_channel, Receiver};
+use tokio::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,16 +123,16 @@ impl Read for SyncChannelSource {
                 .rx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .recv();
+                .blocking_recv();
             match chunk {
-                Ok(chunk) => {
+                Some(chunk) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.buf = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0),
+                None => return Ok(0),
             }
         }
         let avail = &self.buf[self.pos..];
@@ -583,6 +583,7 @@ async fn spawn_youtube_ffmpeg_pipeline(
         "-c:a", "libopus",
         "-b:a", "128k",
         "-vbr", "on",
+        "-frame_duration", "20",
         "-f", "ogg",
         "-ar", "48000",
         "-ac", "2",
@@ -662,7 +663,7 @@ async fn spawn_youtube_ffmpeg_pipeline(
         drop(ffmpeg_stdin);
     });
 
-    let (tx, rx) = sync_channel::<Vec<u8>>(128);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
     let (prebuf_tx, prebuf_rx) = tokio::sync::oneshot::channel::<()>();
 
     let pump_handle = tokio::spawn(async move {
@@ -685,7 +686,7 @@ async fn spawn_youtube_ffmpeg_pipeline(
                     if let Some(ref mut f) = cache_file {
                         let _ = f.write_all(&chunk).await;
                     }
-                    if tx.send(chunk).is_err() {
+                    if tx.send(chunk).await.is_err() {
                         break;
                     }
                     if !notified && total >= PREBUFFER_BYTES {
@@ -899,9 +900,9 @@ mod tests {
 
     #[test]
     fn sync_channel_source_reads_across_chunks_and_eof() {
-        let (tx, rx) = sync_channel(4);
-        tx.send(vec![1, 2, 3]).unwrap();
-        tx.send(vec![4, 5]).unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(vec![1, 2, 3]).unwrap();
+        tx.try_send(vec![4, 5]).unwrap();
         drop(tx);
 
         let mut src = SyncChannelSource {

@@ -90,14 +90,15 @@ vision_video:
   # bytedance/doubao-seed-1.8, qwen/qwen3.8-flash, xiaomi/mimo-v2.6-flash,
   # minimax/minimax-m3.1-flash.
   # Model Cina dipilih karena lebih patuh pada system prompt berkarakter.
-  model: z-ai/glm-4.6v-flash-free
+  model: qwen/qwen3.7-flash
   timeout_ms: 240000
   # Batas unduh dari Discord. Clip 30 detik biasanya ~50MB.
   download_max_bytes: 104857600
   # Target setelah dikompres (base64 membengkak ~33%).
   target_bytes: 9437184
   max_duration_s: 90
-  max_height: 480
+  max_height: 720
+  max_width: 1280
   min_prompt_tokens: 100
 
 # ── Katalog model (/models) ─────────────────────────────────────────────────
@@ -111,7 +112,7 @@ auto_chat:
   # Persentase peluang ikut nimbrung saat kondisi biasa.
   reply_chance: 30
   # Jumlah pesan minimal sebelum boleh membalas lagi.
-  min_messages_between_replies: 6
+  min_messages_between_replies: 4
   reply_cooldown_ms: 120000
   # Pesan beruntun dari orang yang sama dalam jendela ini dianggap satu
   # giliran bicara, bukan beberapa trigger terpisah.
