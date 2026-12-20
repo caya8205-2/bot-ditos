@@ -1,6 +1,8 @@
 node_modules/
 .venv-bg-removal/
 .env
+/target/
+*.migrated
 # Local bot state (should not be committed)
 memory.json
 memory.json.migrated
