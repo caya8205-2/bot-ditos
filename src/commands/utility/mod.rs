@@ -1,0 +1,12 @@
+pub mod choice;
+pub mod clear;
+pub mod google;
+pub mod help;
+pub mod ocr;
+pub mod ping;
+pub mod remind;
+pub mod removebg;
+pub mod serverinfo;
+pub mod stats;
+pub mod userinfo;
+pub mod weather;
