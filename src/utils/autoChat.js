@@ -7,6 +7,8 @@ const {
     getImageAttachments,
     getVideoAttachments,
     buildImageContext,
+    collectImageCandidates,
+    formatHistoryLines,
     buildVideoContext,
     renderImageParts,
     renderVideoParts,
@@ -248,24 +250,7 @@ async function generateAutoReply(message, textContent) {
         }
 
         const contextPrompt = recentMessages.length > 0
-            ? recentMessages.map((m) => {
-                const text = m.content?.trim() || "";
-                if (/^\*.*\*$/.test(text)) return `${m.username}: [aksi RP]`;
-
-                const bits = [];
-                if (m.replyTo?.messageId) {
-                    const target = m.replyTo.username ? `@${m.replyTo.username}` : 'pesan lain';
-                    const snippet = m.replyTo.content ? `: "${m.replyTo.content.slice(0, 120)}"` : '';
-                    bits.push(`(membalas ${target}${snippet})`);
-                }
-                if (Array.isArray(m.imageUrls) && m.imageUrls.length) {
-                    bits.push('[mengirim gambar]');
-                }
-
-                const suffix = bits.length ? ` ${bits.join(' ')}` : '';
-                const body = text || (bits.length ? '' : '[pesan kosong]');
-                return `${m.username}${suffix}: ${body}`.trimEnd();
-            }).join("\n")
+            ? formatHistoryLines(recentMessages).join("\n")
             : "Belum ada obrolan sebelumnya.";
 
         // Memory Context
@@ -286,33 +271,12 @@ async function generateAutoReply(message, textContent) {
         // gambar terbaru di riwayat channel. Kalau model aktif multimodal,
         // gambar dikirim langsung sebagai image part tanpa OCR (jalur yang
         // sama dengan command d!chat). Kalau tidak, fallback ke Gemini adapter.
-        const imageCandidates = [];
-
-        for (const attachment of getImageAttachments(message)) {
-            imageCandidates.push({
-                attachment,
-                label: `Gambar yang dikirim ${message.author.username} sekarang`,
-            });
-        }
-
-        if (referencedMessage) {
-            for (const attachment of getImageAttachments(referencedMessage)) {
-                imageCandidates.push({
-                    attachment,
-                    label: `Gambar dari ${referencedMessage.author?.username || 'user'} pada pesan yang direply`,
-                });
-            }
-        }
-
-        for (const m of [...recentMessages].reverse()) {
-            if (!Array.isArray(m.imageUrls)) continue;
-            for (const url of m.imageUrls) {
-                imageCandidates.push({
-                    attachment: { url },
-                    label: `Gambar dari ${m.username} di obrolan sebelumnya`,
-                });
-            }
-        }
+        const imageCandidates = collectImageCandidates({
+            message,
+            referencedMessage,
+            historyMessages: recentMessages,
+            promptText: userText,
+        });
 
         const imageEntries = await buildImageContext(imageCandidates);
         const imageParts = renderImageParts(imageEntries);

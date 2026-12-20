@@ -168,6 +168,14 @@ async function playNext(guildId) {
 
     let song = queue.songs[0];
 
+    // Jika lagu Spotify di antrian masuk saat spotstream belum terautentikasi,
+    // cek ulang apakah spotstream sekarang sudah siap sebelum fallback ke YouTube.
+    if (song.source !== 'spotify' && !song.videoId && song.spotifyId) {
+        if (await spotifyResolver.isSpotstreamReady()) {
+            song.source = 'spotify';
+        }
+    }
+
     // Resolve videoId jika belum ada (lazy legacy Spotify tracks yang bukan direct stream)
     if (song.source !== 'spotify' && !song.videoId) {
         if (song.isResolving) {
@@ -273,7 +281,11 @@ async function playNext(guildId) {
                             try { child.stdin.destroy(); } catch {}
                         });
                         piped = true;
+                    } else {
+                        console.warn(`[Music] Innertube full stream HTTP ${fullRes.status} (${fullRes.statusText}) for ${song.title}`);
                     }
+                } else {
+                    console.warn(`[Music] Innertube probe HTTP ${res.status} (${res.statusText}) for ${song.title}`);
                 }
             } catch (err) {
                 console.warn(`[Music] Innertube stream error for ${song.title}:`, err.message);
@@ -299,6 +311,15 @@ async function playNext(guildId) {
 
                 ytProc.stdout.pipe(child.stdin);
                 ytProc.stdout.on('error', () => {});
+                ytProc.stderr.on('data', (data) => {
+                    const msg = data.toString().trim();
+                    if (msg) console.warn(`[yt-dlp] ${msg}`);
+                });
+                ytProc.on('close', (code) => {
+                    if (code && code !== 0) {
+                        console.warn(`[Music] yt-dlp exited with code ${code} for ${song.title}`);
+                    }
+                });
                 ytProc.on('error', (err) => {
                     console.error('[Music] yt-dlp process error:', err.message);
                     try { child.stdin.destroy(); } catch {}

@@ -424,6 +424,161 @@ function detectConversationTone(texts = []) {
     return { tone, seriousHits, humorHits };
 }
 
+function truncateSnippet(text, maxLen = 80) {
+    const clean = (text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    return clean.length > maxLen ? `${clean.slice(0, maxLen - 3)}...` : clean;
+}
+
+/**
+ * Mode pengiriman gambar riwayat channel, dari config.yaml `vision.history_images`:
+ * - `keyword` (bawaan): gambar riwayat hanya dikirim kalau pesan merujuk ke gambar.
+ * - `always`: selalu isi sisa kuota dengan gambar riwayat (perilaku lama, boros token).
+ * - `off`: gambar riwayat tidak pernah dikirim.
+ */
+function getHistoryImageMode() {
+    try {
+        const botConfig = require('./botConfig');
+        const raw = String(botConfig.getSection('vision', {}).history_images ?? 'keyword')
+            .trim()
+            .toLowerCase();
+        return ['keyword', 'always', 'off'].includes(raw) ? raw : 'keyword';
+    } catch {
+        return 'keyword';
+    }
+}
+
+// Kata ini sengaja berupa frasa: kata tunggal "ini"/"itu" muncul di hampir
+// semua chat dan akan membuat gambar riwayat terkirim terus.
+const IMAGE_REFERENCE_PATTERN = new RegExp(
+    '\\b(' + [
+        'gambar', 'gmbr', 'foto', 'pic', 'pict', 'picture', 'image', 'img',
+        'screenshot', 'screen\\s?shot', 'ss', 'meme', 'thumbnail', 'poster',
+        'liat', 'lihat', 'ngeliat', 'kelihatan', 'keliatan', 'kelihatannya',
+        'baca\\s+lagi', 'baca\\s+ulang', 'cek\\s+lagi', 'perhatiin',
+        'yang\\s+tadi', 'yg\\s+tadi', 'yang\\s+barusan', 'yg\\s+barusan',
+        'yang\\s+ini', 'yg\\s+ini', 'yang\\s+itu', 'yg\\s+itu',
+        'ini\\s+apa', 'itu\\s+apa', 'tulisan', 'teks\\s+di', 'warna',
+    ].join('|') + ')\\b',
+    'i'
+);
+
+function promptReferencesImage(text) {
+    return typeof text === 'string' && IMAGE_REFERENCE_PATTERN.test(text);
+}
+
+/**
+ * Kumpulkan kandidat gambar dengan prioritas:
+ * 1) pesan saat ini (FOKUS UTAMA), 2) pesan yang direply, 3) riwayat channel.
+ * Gambar riwayat diambil dari yang paling baru hingga kuota penuh, lalu
+ * diurutkan ulang secara kronologis (lebih awal -> lebih baru) dengan label
+ * bernomor agar model tidak tertukar antar foto lama dan foto baru.
+ */
+function collectImageCandidates({
+    message,
+    referencedMessage = null,
+    historyMessages = [],
+    maxImages = MAX_IMAGES_PER_PROMPT,
+    promptText = '',
+    historyMode = null,
+} = {}) {
+    const mode = historyMode || getHistoryImageMode();
+    const allowHistory = mode === 'always'
+        || (mode === 'keyword' && promptReferencesImage(promptText));
+    const candidates = [];
+    const seenUrls = new Set();
+
+    const currentAttachments = getImageAttachments(message);
+    const authorName = message?.author?.username || 'user';
+    currentAttachments.forEach((attachment, idx) => {
+        if (!attachment?.url || seenUrls.has(attachment.url) || candidates.length >= maxImages) return;
+        seenUrls.add(attachment.url);
+        const label = currentAttachments.length > 1
+            ? `Gambar #${idx + 1} pada pesan ${authorName} SEKARANG (FOKUS UTAMA)`
+            : `Gambar pada pesan ${authorName} SEKARANG (FOKUS UTAMA)`;
+        candidates.push({ attachment, label });
+    });
+
+    if (referencedMessage && candidates.length < maxImages) {
+        const refAuthor = referencedMessage.author?.username || 'user';
+        const refSnippet = truncateSnippet(referencedMessage.content);
+        const refSuffix = refSnippet ? ` (teks: "${refSnippet}")` : '';
+        for (const attachment of getImageAttachments(referencedMessage)) {
+            if (!attachment?.url || seenUrls.has(attachment.url) || candidates.length >= maxImages) continue;
+            seenUrls.add(attachment.url);
+            candidates.push({
+                attachment,
+                label: `Gambar pada pesan ${refAuthor} yang sedang direply${refSuffix}`,
+            });
+        }
+    }
+
+    const remaining = maxImages - candidates.length;
+    if (allowHistory && remaining > 0 && Array.isArray(historyMessages) && historyMessages.length) {
+        const pickedReversed = [];
+        for (const m of [...historyMessages].reverse()) {
+            if (!Array.isArray(m?.imageUrls)) continue;
+            for (const url of [...m.imageUrls].reverse()) {
+                if (!url || seenUrls.has(url)) continue;
+                seenUrls.add(url);
+                pickedReversed.push({
+                    url,
+                    username: m.username || 'user',
+                    snippet: truncateSnippet(m.content),
+                });
+                if (pickedReversed.length >= remaining) break;
+            }
+            if (pickedReversed.length >= remaining) break;
+        }
+
+        const chronological = pickedReversed.reverse();
+        chronological.forEach((item, idx) => {
+            const textNote = item.snippet ? `, teks: "${item.snippet}"` : ', tanpa teks';
+            let orderNote = '';
+            if (chronological.length > 1) {
+                const pos = idx === 0
+                    ? 'lebih awal'
+                    : (idx === chronological.length - 1 ? 'lebih baru' : 'urutan tengah');
+                orderNote = ` #${idx + 1} (${pos}${textNote})`;
+            } else if (item.snippet) {
+                orderNote = ` (teks: "${item.snippet}")`;
+            }
+
+            candidates.push({
+                attachment: { url: item.url },
+                label: `Referensi gambar sebelumnya dari ${item.username}${orderNote}`,
+            });
+        });
+    }
+
+    return candidates;
+}
+
+/**
+ * Format baris riwayat obrolan channel agar pesan bergambar dan balasan tetap
+ * terlihat jelas di konteks teks untuk `d!chat` maupun `auto-chat`.
+ */
+function formatHistoryLines(messages = []) {
+    return messages.map((m) => {
+        const text = m.content?.trim() || '';
+        if (/^\*.*\*$/.test(text)) return `${m.username}: [aksi RP]`;
+
+        const bits = [];
+        if (m.replyTo?.messageId) {
+            const target = m.replyTo.username ? `@${m.replyTo.username}` : 'pesan lain';
+            const snippet = m.replyTo.content ? `: "${m.replyTo.content.slice(0, 120)}"` : '';
+            bits.push(`(membalas ${target}${snippet})`);
+        }
+        if (Array.isArray(m.imageUrls) && m.imageUrls.length) {
+            bits.push(m.imageUrls.length > 1 ? `[mengirim ${m.imageUrls.length} gambar]` : '[mengirim gambar]');
+        }
+
+        const suffix = bits.length ? ` ${bits.join(' ')}` : '';
+        const body = text || (bits.length ? '' : '[pesan kosong]');
+        return `${m.username}${suffix}: ${body}`.trimEnd();
+    });
+}
+
 module.exports = {
     MAX_IMAGES_PER_PROMPT,
     MAX_VIDEOS_PER_PROMPT,
@@ -434,6 +589,10 @@ module.exports = {
     processImageAttachment,
     processVideoAttachment,
     buildImageContext,
+    collectImageCandidates,
+    getHistoryImageMode,
+    promptReferencesImage,
+    formatHistoryLines,
     buildVideoContext,
     renderImageParts,
     renderVideoParts,

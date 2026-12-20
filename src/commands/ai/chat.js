@@ -10,6 +10,8 @@ const {
     getImageAttachments,
     getVideoAttachments,
     buildImageContext,
+    collectImageCandidates,
+    formatHistoryLines,
     buildVideoContext,
     renderImageParts,
     renderVideoParts,
@@ -145,38 +147,18 @@ module.exports = {
             // gambar langsung sebagai image part tanpa OCR; model teks murni
             // memakai deskripsi Gemini.
             const activeModel = getActiveChatModelInfo();
-            const imageCandidates = [];
-
-            for (const attachment of getImageAttachments(message)) {
-                imageCandidates.push({
-                    attachment,
-                    label: `Gambar yang dikirim ${message.author.username} sekarang`,
-                });
-            }
-
-            if (referencedMessage) {
-                for (const attachment of getImageAttachments(referencedMessage)) {
-                    imageCandidates.push({
-                        attachment,
-                        label: `Gambar dari ${referencedMessage.author?.username || 'user'} pada pesan yang direply`,
-                    });
-                }
-            }
-
             const channelId = message.channel.id;
             const chHistoryData = channelHistory.get(channelId);
+            const recentHistory = (chHistoryData && chHistoryData.length)
+                ? filterChannelHistory(chHistoryData).slice(-MAX_CHANNEL_CONTEXT)
+                : [];
 
-            if (chHistoryData && chHistoryData.length) {
-                for (const m of filterChannelHistory(chHistoryData).slice(-MAX_CHANNEL_CONTEXT).reverse()) {
-                    if (!Array.isArray(m.imageUrls)) continue;
-                    for (const url of m.imageUrls) {
-                        imageCandidates.push({
-                            attachment: { url },
-                            label: `Gambar dari ${m.username} di obrolan sebelumnya`,
-                        });
-                    }
-                }
-            }
+            const imageCandidates = collectImageCandidates({
+                message,
+                referencedMessage,
+                historyMessages: recentHistory,
+                promptText: prompt,
+            });
 
             const imageEntries = await buildImageContext(imageCandidates);
             const imageParts = renderImageParts(imageEntries);
@@ -265,13 +247,8 @@ module.exports = {
 
             let channelContextPrompt = null;
 
-            if (chHistoryData && chHistoryData.length) {
-                const recent = filterChannelHistory(chHistoryData).slice(-MAX_CHANNEL_CONTEXT);
-                const filtered = recent.map((m) => {
-                    const text = m.content?.trim() || "";
-                    if (/^\*.*\*$/.test(text)) return `${m.username}: [aksi RP]`;
-                    return `${m.username}: ${m.content}`;
-                });
+            if (recentHistory.length) {
+                const filtered = formatHistoryLines(recentHistory);
                 channelContextPrompt = {
                     role: 'system',
                     content:

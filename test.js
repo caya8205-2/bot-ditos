@@ -923,6 +923,93 @@ async function testAll() {
         console.log(' -> PASS: reasoning tidak bocor ke chat');
     }
 
+    console.log('\n[TEST] Checking chronological multi-image ordering & history formatting...');
+    {
+        const mc = require('./src/utils/messageContext');
+        const historyMessages = [
+            { username: 'caya', content: 'foto lama bengkok', imageUrls: ['https://cdn/1.jpg'] },
+            { username: 'caya', content: '', imageUrls: ['https://cdn/2.jpg'] },
+            {
+                username: 'caya',
+                content: 'ini shockbreaker lama pasca tabrakan',
+                imageUrls: ['https://cdn/3.jpg'],
+                replyTo: { messageId: 'm1', username: 'Bot Ditos', content: 'baca lagi' },
+            },
+        ];
+        const currentMsg = {
+            author: { username: 'caya' },
+            content: 'ini shockbreaker lama pasca tabrakan',
+            attachments: new Map([['cur', { url: 'https://cdn/3.jpg', contentType: 'image/jpeg' }]]),
+        };
+
+        const withCurrent = mc.collectImageCandidates({
+            message: currentMsg,
+            historyMessages,
+            historyMode: 'always',
+        });
+        assert.strictEqual(withCurrent.length, 3, 'Total kandidat gambar harus 3');
+        assert.strictEqual(withCurrent[0].attachment.url, 'https://cdn/3.jpg', 'Gambar pesan sekarang harus di urutan pertama');
+        assert.ok(withCurrent[0].label.includes('SEKARANG (FOKUS UTAMA)'), 'Gambar pesan sekarang harus berlabel FOKUS UTAMA');
+        assert.strictEqual(withCurrent[1].attachment.url, 'https://cdn/1.jpg', 'Gambar history harus berurutan kronologis (lebih awal dulu)');
+        assert.strictEqual(withCurrent[2].attachment.url, 'https://cdn/2.jpg', 'Gambar history berikutnya harus menyusul kronologis');
+        assert.ok(withCurrent[1].label.includes('#1 (lebih awal, teks: "foto lama bengkok")'));
+
+        const historyOnly = mc.collectImageCandidates({
+            message: { author: { username: 'caya' }, content: 'baca lagi bos', attachments: new Map() },
+            historyMessages,
+            historyMode: 'always',
+        });
+        assert.deepStrictEqual(
+            historyOnly.map((c) => c.attachment.url),
+            ['https://cdn/1.jpg', 'https://cdn/2.jpg', 'https://cdn/3.jpg'],
+            'Tanpa lampiran baru, gambar history harus urut kronologis dari yang paling awal'
+        );
+
+        const formatted = mc.formatHistoryLines(historyMessages);        assert.ok(formatted[1].includes('[mengirim gambar]'), 'Pesan gambar tanpa teks harus tetap ditandai [mengirim gambar]');
+        assert.ok(formatted[2].includes('(membalas @Bot Ditos: "baca lagi")'), 'Info reply harus ikut terformat');
+        console.log(' -> PASS: multi-image context ordered chronologically with clear labels');
+    }
+
+    console.log('\n[TEST] Checking history images are gated (token saving)...');
+    {
+        const mc = require('./src/utils/messageContext');
+        const history = [{ username: 'caya', content: 'foto', imageUrls: ['https://cdn/old.jpg'] }];
+        const emptyMsg = { author: { username: 'caya' }, content: '', attachments: new Map() };
+
+        const trivial = mc.collectImageCandidates({
+            message: emptyMsg, historyMessages: history, promptText: 'tets woioioio', historyMode: 'keyword',
+        });
+        assert.strictEqual(trivial.length, 0, 'Chat biasa tidak boleh membawa gambar riwayat');
+
+        const bareDemonstrative = mc.collectImageCandidates({
+            message: emptyMsg, historyMessages: history, promptText: 'ini bener gak sih', historyMode: 'keyword',
+        });
+        assert.strictEqual(bareDemonstrative.length, 0, 'Kata "ini" saja tidak boleh memicu gambar riwayat');
+
+        for (const text of ['baca lagi bos', 'liat foto ini', 'gimana menurut lu yang tadi', 'ini apa']) {
+            const hit = mc.collectImageCandidates({
+                message: emptyMsg, historyMessages: history, promptText: text, historyMode: 'keyword',
+            });
+            assert.strictEqual(hit.length, 1, `"${text}" harus memicu gambar riwayat`);
+        }
+
+        const off = mc.collectImageCandidates({
+            message: emptyMsg, historyMessages: history, promptText: 'liat foto ini', historyMode: 'off',
+        });
+        assert.strictEqual(off.length, 0, 'Mode off tidak pernah mengirim gambar riwayat');
+
+        const withAttachment = mc.collectImageCandidates({
+            message: {
+                author: { username: 'caya' }, content: 'tets',
+                attachments: new Map([['a', { url: 'https://cdn/new.jpg', contentType: 'image/jpeg' }]]),
+            },
+            historyMessages: history, promptText: 'tets', historyMode: 'keyword',
+        });
+        assert.deepStrictEqual(withAttachment.map((c) => c.attachment.url), ['https://cdn/new.jpg'],
+            'Gambar di pesan sekarang tetap dikirim, riwayat tidak ikut');
+        console.log(' -> PASS: gambar riwayat hanya dikirim saat dirujuk');
+    }
+
     console.log('\nALL SUITE TESTS PASSED SUCCESSFULLY.');
 }
 
