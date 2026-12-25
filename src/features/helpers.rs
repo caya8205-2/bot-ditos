@@ -241,11 +241,16 @@ pub fn extract_reaction_and_clean_reply(
 
     if id_re.is_match(&raw) {
         if let Ok(id) = raw.parse::<u64>() {
+            let name = guild_emojis
+                .iter()
+                .find(|(_, gid)| *gid == id)
+                .map(|(n, _)| n.clone())
+                .or_else(|| Some("_".into()));
             return (
                 Some(ReactionType::Custom {
                     animated: false,
                     id: id.into(),
-                    name: None,
+                    name,
                 }),
                 clean,
             );
@@ -401,6 +406,29 @@ mod tests {
         let (r3, text3) = extract_reaction_and_clean_reply("[react: none] ok", &[]);
         assert!(r3.is_none());
         assert_eq!(text3, "ok");
+
+        let guild = vec![("bwakakak2".to_string(), 1_299_912_831_826_788_385)];
+        let (r4, text4) = extract_reaction_and_clean_reply("[react: 1299912831826788385] sip", &guild);
+        assert_eq!(
+            r4,
+            Some(ReactionType::Custom {
+                animated: false,
+                id: 1_299_912_831_826_788_385.into(),
+                name: Some("bwakakak2".into()),
+            })
+        );
+        assert_eq!(text4, "sip");
+
+        let (r5, text5) = extract_reaction_and_clean_reply("[react: 1299912831826788385]", &[]);
+        assert_eq!(
+            r5,
+            Some(ReactionType::Custom {
+                animated: false,
+                id: 1_299_912_831_826_788_385.into(),
+                name: Some("_".into()),
+            })
+        );
+        assert_eq!(text5, "");
     }
 
     #[test]

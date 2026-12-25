@@ -10,9 +10,10 @@ use crate::features::helpers::{
     extract_reaction_and_clean_reply, guild_emojis_snapshot, save_to_channel_history,
 };
 use crate::features::message_context::{
-    build_image_context, build_video_context, collect_image_candidates, detect_conversation_tone,
-    filter_channel_history, format_history_lines, get_image_attachments, get_video_attachments,
-    render_image_parts, render_video_parts, resolve_referenced_message, VideoCandidate,
+    build_emoji_context, build_image_context, build_video_context, collect_image_candidates,
+    detect_conversation_tone, filter_channel_history, format_history_lines, get_message_image_urls,
+    get_video_attachments, render_image_parts, render_video_parts, resolve_message_with_embeds,
+    resolve_referenced_message, VideoCandidate,
 };
 use crate::llm::prompt_builder::prepare_prompt_messages;
 use crate::llm::thinking::is_thinking_unavoidable;
@@ -238,10 +239,11 @@ pub async fn generate_auto_reply(
         .collect();
 
     let referenced = resolve_referenced_message(ctx, msg).await;
+    let resolved_msg = resolve_message_with_embeds(ctx, msg).await;
     let reply_context = referenced.as_ref().map(|r| {
         let body = if !r.content.trim().is_empty() {
             r.content.trim().chars().take(400).collect::<String>()
-        } else if !get_image_attachments(r).is_empty() {
+        } else if !get_message_image_urls(r).is_empty() {
             "[mengirim gambar]".into()
         } else {
             "[pesan kosong]".into()
@@ -276,13 +278,14 @@ pub async fn generate_auto_reply(
         }
     }
 
-    let current_img_urls: Vec<String> = get_image_attachments(msg).iter().map(|a| a.url.clone()).collect();
-    let ref_img_urls: Vec<String> = referenced
+    let current_img_urls = get_message_image_urls(&resolved_msg);
+    let ref_img_urls = referenced
         .as_ref()
-        .map(|r| get_image_attachments(r).iter().map(|a| a.url.clone()).collect())
+        .map(get_message_image_urls)
         .unwrap_or_default();
     let history_mode = state.config.read().unwrap().data.vision.history_images.clone();
 
+    let seen_images = state.seen_images_snapshot(channel_id);
     let img_cands = collect_image_candidates(
         &msg.author.name,
         &current_img_urls,
@@ -293,11 +296,12 @@ pub async fn generate_auto_reply(
         user_text,
         &history_mode,
         3,
+        Some(&seen_images),
     );
     let img_entries = build_image_context(state, &img_cands).await;
     let img_parts = render_image_parts(&img_entries);
 
-    let mut vid_cands: Vec<VideoCandidate> = get_video_attachments(msg)
+    let mut vid_cands: Vec<VideoCandidate> = get_video_attachments(&resolved_msg)
         .into_iter()
         .map(|a| VideoCandidate {
             url: a.url.clone(),
@@ -316,8 +320,9 @@ pub async fn generate_auto_reply(
     }
     let active_model = state.llm.get_active_chat_model_info().model;
     if !img_entries.is_empty() {
+        let direct_vision = img_entries.iter().any(|e| e.data_url.is_some());
         println!(
-            "[AutoChat] Menyertakan {} gambar ke prompt (model: {active_model})",
+            "[AutoChat] Menyertakan {} gambar ke prompt (model: {active_model}, vision: {direct_vision})",
             img_entries.len()
         );
     }
@@ -335,6 +340,24 @@ pub async fn generate_auto_reply(
     }
     let vid_parts = render_video_parts(&vid_entries);
 
+    let bot_id = *state.bot_user_id.read().unwrap();
+    let (emoji_lines, emoji_new, emoji_hits) = build_emoji_context(
+        state,
+        user_text,
+        referenced
+            .as_ref()
+            .filter(|r| bot_id != Some(r.author.id))
+            .map(|r| r.content.as_str()),
+        &recent,
+    )
+    .await;
+    if !emoji_lines.is_empty() {
+        println!(
+            "[AutoChat] Menyertakan {} keterangan custom emoji (baru: {emoji_new}, cache: {emoji_hits})",
+            emoji_lines.len()
+        );
+    }
+
     let mut media_descs = Vec::new();
     for e in &img_entries {
         if let Some(ref d) = e.description {
@@ -346,11 +369,17 @@ pub async fn generate_auto_reply(
             media_descs.push(format!("{}: {d}", e.label));
         }
     }
-    let user_text_with_media = if media_descs.is_empty() {
+    let mut user_text_with_media = if media_descs.is_empty() {
         user_text.to_string()
     } else {
         format!("{user_text}\n\n[Media:\n{}]", media_descs.join("\n"))
     };
+    if !emoji_lines.is_empty() {
+        user_text_with_media = format!(
+            "{user_text_with_media}\n\n[Keterangan custom emoji di obrolan:\n{}]",
+            emoji_lines.join("\n")
+        );
+    }
 
     let mut tone_inputs: Vec<&str> = recent.iter().map(|m| m.content.as_str()).collect();
     tone_inputs.push(user_text);
@@ -362,12 +391,20 @@ pub async fn generate_auto_reply(
 
     let system_text = format!(
         "Waktu sekarang (dari PC user): {local_time}\n\
-Kamu adalah Bot Ditos.\n\
-Baca ruangan:\n- {tone_instruction}\n\
-{memory_context}{}\n\
-Obrolan terakhir di channel:\n{context_prompt}",
-        reply_context.unwrap_or_default()
+Kamu adalah Bot Ditos.\
+{memory_context}\n\
+Obrolan terakhir di channel:\n{context_prompt}"
     );
+    let tone_msg = json!({
+        "role": "system",
+        "content": format!("Suasana obrolan saat ini: {tone_instruction}")
+    });
+    let reply_msg = reply_context.map(|rc| {
+        json!({
+            "role": "system",
+            "content": rc.trim().to_string()
+        })
+    });
     let user_prompt_text = format!(
         "Ini pesan terbaru dari {}:\n\"{user_text_with_media}\"\n\nReply secara natural dan singkat.",
         msg.author.name
@@ -396,10 +433,14 @@ Obrolan terakhir di channel:\n{context_prompt}",
             };
             let (prepared, max_tokens) = {
                 let cfg = state.config.read().unwrap();
-                let raw = vec![
+                let mut raw = vec![
                     json!({"role": "system", "content": system_text}),
-                    json!({"role": "user", "content": effective_user}),
+                    tone_msg.clone(),
                 ];
+                if let Some(ref rm) = reply_msg {
+                    raw.push(rm.clone());
+                }
+                raw.push(json!({"role": "user", "content": effective_user}));
                 let prep = prepare_prompt_messages(&raw, "auto-chat", &cfg);
                 let big = !media_parts.is_empty()
                     || is_thinking_unavoidable(&state.llm.catalog, &cfg, &bound.model);
@@ -421,11 +462,15 @@ Obrolan terakhir di channel:\n{context_prompt}",
     };
 
     let raw_reply = completion.content?;
+    if !img_cands.is_empty() {
+        state.mark_images_seen(channel_id, img_cands.iter().map(|c| c.url.as_str()));
+    }
     let emojis = guild_emojis_snapshot(ctx, msg.guild_id);
     let (reaction, clean) = extract_reaction_and_clean_reply(&raw_reply, &emojis);
     if let Some(r) = reaction {
-        if let Err(e) = msg.react(&ctx.http, r).await {
-            eprintln!("[AutoChat] Gagal react: {e}");
+        match msg.react(&ctx.http, r.clone()).await {
+            Ok(_) => println!("[AutoChat] Reacted ke pesan {}: {r}", msg.author.name),
+            Err(e) => eprintln!("[AutoChat] Gagal react ({r}): {e}"),
         }
     }
     if clean.chars().count() >= 2 {

@@ -18,8 +18,8 @@ providers:
     base_url: https://openrouter.ai/api/v1
     key_env: OPENROUTER_KEY
 fallback_model:
-  provider: 9router
-  model: oc/deepseek-v4.1-flash-free
+  provider: zenmux
+  model: qwen/qwen3.7-flash
 
 # ── Provider cadangan terakhir (Groq) ───────────────────────────────────────
 groq:
@@ -35,7 +35,7 @@ thinking:
   # Matikan proses berpikir model kalau provider mengizinkannya. Yang dikirim ke
   # chat jadi hanya output, bukan catatan berpikir. Parameter yang dipakai
   # dipilih dari capabilities.thinkingFormat di katalog, bukan ditebak.
-  disable: true
+  disable: false
   # Jangan pernah memakai isi reasoning sebagai jawaban saat content kosong.
   # Dulu ini yang membuat pikiran mentah model muncul di chat.
   never_use_as_reply: true
@@ -58,7 +58,7 @@ vision:
   # Tidak tampil di halaman listing ZenMux tapi tersedia di /models.
   # Kalau model ini gagal (misal preview dicabut), ganti ke z-ai/glm-5.3-flash
   # ($0.075/M input, $0.25/M output).
-  model: dots-studio/dots3-note-prev
+  model: qwen/qwen3.7-flash
   timeout_ms: 60000
   max_dimension: 1024
   # Di bawah jumlah token ini, gambar dianggap tidak benar-benar diproses.
@@ -90,7 +90,7 @@ vision_video:
   # bytedance/doubao-seed-1.8, qwen/qwen3.8-flash, xiaomi/mimo-v2.6-flash,
   # minimax/minimax-m3.1-flash.
   # Model Cina dipilih karena lebih patuh pada system prompt berkarakter.
-  model: qwen/qwen3.7-flash
+  model: google/gemini-helium
   timeout_ms: 240000
   # Batas unduh dari Discord. Clip 30 detik biasanya ~50MB.
   download_max_bytes: 104857600

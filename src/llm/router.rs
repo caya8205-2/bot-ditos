@@ -268,6 +268,44 @@ impl LlmService {
         }
     }
 
+    pub async fn get_active_vision_provider(&self) -> Option<(String, String, String)> {
+        let now = now_ms();
+        let chain = self.get_router_provider_chain();
+        if !chain.is_empty() && now >= self.niner_unavailable_until.load(Ordering::SeqCst) {
+            if let Some(active) = chain.iter().find(|e| !self.is_model_on_cooldown(&e.model)) {
+                return if self
+                    .catalog
+                    .is_vision_supported_async(&self.http, &self.config, &active.model)
+                    .await
+                {
+                    Some((
+                        active.base_url.clone(),
+                        active.api_key.clone(),
+                        active.model.clone(),
+                    ))
+                } else {
+                    None
+                };
+            }
+        }
+        if !self.groq_keys.is_empty() {
+            let groq_model = self.config.read().unwrap().get_groq_model();
+            if self
+                .catalog
+                .is_vision_supported_async(&self.http, &self.config, &groq_model)
+                .await
+            {
+                let idx = self.pick_groq_key_index();
+                return Some((
+                    "https://api.groq.com/openai/v1".into(),
+                    self.groq_keys[idx].key.clone(),
+                    groq_model,
+                ));
+            }
+        }
+        None
+    }
+
     pub fn get_provider_status(&self) -> LlmProviderStatus {
         let cfg = self.config.read().unwrap();
         let primary_model = cfg.get_active_model();
@@ -754,5 +792,54 @@ mod tests {
 
         assert_eq!(res.content.as_deref(), Some("from k2"));
         assert_eq!(*keys.lock().unwrap(), vec!["k1", "k2"]);
+    }
+
+    #[tokio::test]
+    async fn active_vision_provider_respects_catalog_and_cooldown() {
+        use crate::llm::catalog::{ModelCapEntry, ThinkingInfo};
+
+        let svc = LlmService::new_with_groq_keys(reqwest::Client::new(), test_cfg(), vec![]);
+        let entry = |vision: bool, base: &str| ModelCapEntry {
+            vision,
+            video: false,
+            provider_base_url: base.into(),
+            thinking: ThinkingInfo {
+                reasoning: false,
+                format: None,
+                can_disable: false,
+                effort_supported: false,
+                known: false,
+            },
+        };
+        let mut p1 = HashMap::new();
+        p1.insert("primary/model".into(), entry(true, "https://p1.test/v1"));
+        let mut p2 = HashMap::new();
+        p2.insert("fallback/model".into(), entry(false, "https://p2.test/v1"));
+        svc.catalog.insert_cache("https://p1.test/v1", p1);
+        svc.catalog.insert_cache("https://p2.test/v1", p2.clone());
+
+        let active = svc.get_active_vision_provider().await;
+        assert_eq!(
+            active,
+            Some((
+                "https://p1.test/v1".into(),
+                String::new(),
+                "primary/model".into(),
+            ))
+        );
+
+        svc.mark_model_unavailable("primary/model", "err");
+        assert_eq!(svc.get_active_vision_provider().await, None);
+
+        p2.insert("fallback/model".into(), entry(true, "https://p2.test/v1"));
+        svc.catalog.insert_cache("https://p2.test/v1", p2);
+        assert_eq!(
+            svc.get_active_vision_provider().await,
+            Some((
+                "https://p2.test/v1".into(),
+                String::new(),
+                "fallback/model".into(),
+            ))
+        );
     }
 }

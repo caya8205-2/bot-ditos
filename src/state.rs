@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -86,6 +86,7 @@ pub struct AppState {
     pub bot_user_id: RwLock<Option<UserId>>,
     pub bot_username: RwLock<String>,
     pub channel_history: DashMap<ChannelId, Vec<HistoryEntry>>,
+    pub seen_channel_images: DashMap<ChannelId, VecDeque<String>>,
     pub active_trivia: DashMap<ChannelId, ActiveTrivia>,
     pub recent_trivia_topics: Mutex<VecDeque<String>>,
     pub bot_activity: DashMap<ChannelId, BotActivity>,
@@ -134,6 +135,7 @@ impl AppState {
             bot_user_id: RwLock::new(None),
             bot_username: RwLock::new("Bot Ditos".into()),
             channel_history: DashMap::new(),
+            seen_channel_images: DashMap::new(),
             active_trivia: DashMap::new(),
             recent_trivia_topics: Mutex::new(VecDeque::new()),
             bot_activity: DashMap::new(),
@@ -151,6 +153,31 @@ impl AppState {
             message_ctx_cache: Arc::new(MediaContextCache::new()),
             removebg,
         })
+    }
+
+    pub fn seen_images_snapshot(&self, channel_id: ChannelId) -> HashSet<String> {
+        self.seen_channel_images
+            .get(&channel_id)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn mark_images_seen<'a>(
+        &self,
+        channel_id: ChannelId,
+        urls: impl IntoIterator<Item = &'a str>,
+    ) {
+        const MAX_SEEN_PER_CHANNEL: usize = 64;
+        let mut entry = self.seen_channel_images.entry(channel_id).or_default();
+        for url in urls {
+            if url.is_empty() || entry.iter().any(|u| u == url) {
+                continue;
+            }
+            entry.push_back(url.to_string());
+            while entry.len() > MAX_SEEN_PER_CHANNEL {
+                entry.pop_front();
+            }
+        }
     }
 }
 

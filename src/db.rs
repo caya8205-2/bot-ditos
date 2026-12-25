@@ -73,6 +73,14 @@ pub struct TriviaScore {
     pub correct: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedEmoji {
+    pub emoji_id: String,
+    pub name: String,
+    pub animated: bool,
+    pub description: String,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -171,6 +179,14 @@ impl Db {
                 username    TEXT NOT NULL,
                 xp          INTEGER NOT NULL DEFAULT 0,
                 correct     INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS emoji_cache (
+                emoji_id    TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                animated    INTEGER NOT NULL DEFAULT 0,
+                description TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
             );",
         )?;
         Ok(())
@@ -725,6 +741,74 @@ impl Db {
             .map(|r| r.flatten().collect())
             .unwrap_or_default()
     }
+
+    pub fn get_emoji_description(&self, emoji_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT description FROM emoji_cache WHERE emoji_id = ?1",
+            [emoji_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn upsert_emoji_description(
+        &self,
+        emoji_id: &str,
+        name: &str,
+        animated: bool,
+        description: &str,
+    ) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO emoji_cache (emoji_id, name, animated, description, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(emoji_id) DO UPDATE SET
+                 name = excluded.name,
+                 animated = excluded.animated,
+                 description = excluded.description,
+                 created_at = excluded.created_at",
+            params![emoji_id, name, animated as i64, description, now_ms()],
+        );
+    }
+
+    pub fn list_emoji_cache(&self) -> Vec<CachedEmoji> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT emoji_id, name, animated, description
+             FROM emoji_cache
+             ORDER BY created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| {
+            Ok(CachedEmoji {
+                emoji_id: row.get(0)?,
+                name: row.get(1)?,
+                animated: row.get::<_, i64>(2)? != 0,
+                description: row.get(3)?,
+            })
+        })
+        .ok()
+        .map(|r| r.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn delete_emoji_cache(&self, id_or_name: &str) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM emoji_cache WHERE emoji_id = ?1 OR LOWER(name) = LOWER(?1)",
+            [id_or_name],
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn clear_emoji_cache(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM emoji_cache", []).unwrap_or(0)
+    }
 }
 
 fn row_to_cached_song(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedSong> {
@@ -858,5 +942,34 @@ mod tests {
         assert_eq!(updated.xp, 15);
         assert_eq!(updated.correct, 2);
         assert_eq!(db.trivia_leaderboard_top(10).len(), 1);
+    }
+
+    #[test]
+    fn emoji_cache_round_trip_and_overwrite() {
+        let db = Db::open_in_memory();
+        assert!(db.get_emoji_description("123456789012345678").is_none());
+        db.upsert_emoji_description("123456789012345678", "bwakakak", false, "tertawa ngakak");
+        assert_eq!(
+            db.get_emoji_description("123456789012345678").as_deref(),
+            Some("tertawa ngakak")
+        );
+        db.upsert_emoji_description("123456789012345678", "bwakakak", true, "animasi ngakak guling");
+        assert_eq!(
+            db.get_emoji_description("123456789012345678").as_deref(),
+            Some("animasi ngakak guling")
+        );
+
+        db.upsert_emoji_description("223456789012345678", "wleee", false, "melet jahil");
+        assert_eq!(db.list_emoji_cache().len(), 2);
+
+        assert_eq!(db.delete_emoji_cache("WLEEE"), 1);
+        assert_eq!(db.list_emoji_cache().len(), 1);
+        assert_eq!(db.delete_emoji_cache("123456789012345678"), 1);
+        assert!(db.list_emoji_cache().is_empty());
+
+        db.upsert_emoji_description("1", "a", false, "desc a");
+        db.upsert_emoji_description("2", "b", false, "desc b");
+        assert_eq!(db.clear_emoji_cache(), 2);
+        assert!(db.list_emoji_cache().is_empty());
     }
 }

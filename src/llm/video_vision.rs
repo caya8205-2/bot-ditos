@@ -17,11 +17,12 @@ use tokio::process::Command;
 use crate::config::ConfigStore;
 use crate::llm::catalog::ModelCatalog;
 use crate::llm::client::{chat_completions, ChatCompletionResult, LlmHttpError};
-use crate::llm::thinking::{build_thinking_params, is_thinking_param_rejection};
+use crate::llm::thinking::{build_thinking_params, is_thinking_param_rejection, strip_reasoning};
 
 const DEFAULT_FRAME_COUNT: usize = 4;
 const GRID_COLUMNS: u32 = 2;
 const FRAME_MAX_DIM: u32 = 640;
+const VIDEO_MAX_TOKENS: u32 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct EncodedVideo {
@@ -216,7 +217,7 @@ impl VideoVisionManager {
                         part
                     ]
                 }],
-                "max_tokens": 2000
+                "max_tokens": VIDEO_MAX_TOKENS
             });
             match self
                 .chat_with_thinking(&base_url, &api_key, &model, payload, timeout_ms)
@@ -224,7 +225,8 @@ impl VideoVisionManager {
             {
                 Ok(res) => {
                     println!("[VisionVideo] Diterima via format \"{label}\"");
-                    let text = res.content.unwrap_or_default().trim().to_string();
+                    let text = res.content.as_deref().map(strip_reasoning).unwrap_or_default();
+                    let finish = res.finish_reason.as_deref().unwrap_or("unknown");
                     if res.prompt_tokens < min_prompt_tokens {
                         self.unsupported_models.insert(model.clone());
                         eprintln!(
@@ -241,13 +243,18 @@ impl VideoVisionManager {
                     if text.is_empty() {
                         // Do not blacklist: video tokens were processed, likely exhausted output/reasoning budget.
                         eprintln!(
-                            "[VisionVideo] Respons kosong dari {model} (finish={:?}, prompt_tokens={}).",
-                            res.finish_reason, res.prompt_tokens
+                            "[VisionVideo] Respons kosong dari {model} (finish={finish}, prompt_tokens={}).",
+                            res.prompt_tokens
                         );
                         return None;
                     }
+                    if finish == "length" {
+                        eprintln!(
+                            "[VisionVideo] Peringatan: deskripsi video terpotong oleh batas max_tokens ({VIDEO_MAX_TOKENS})."
+                        );
+                    }
                     println!(
-                        "[VisionVideo] Selesai ({:.2}MB) -> {} karakter (prompt_tokens={})",
+                        "[VisionVideo] Selesai ({:.2}MB) -> {} karakter (prompt_tokens={}, finish={finish})",
                         video.bytes as f64 / 1_048_576.0,
                         text.len(),
                         res.prompt_tokens
@@ -300,7 +307,7 @@ impl VideoVisionManager {
                     {"type": "image_url", "image_url": {"url": data_url}}
                 ]
             }],
-            "max_tokens": 2000
+            "max_tokens": VIDEO_MAX_TOKENS
         });
         let res = match self
             .chat_with_thinking(&base_url, &api_key, &model, payload, timeout_ms)
@@ -312,14 +319,20 @@ impl VideoVisionManager {
                 return None;
             }
         };
-        let text = res.content.unwrap_or_default().trim().to_string();
+        let text = res.content.as_deref().map(strip_reasoning).unwrap_or_default();
+        let finish = res.finish_reason.as_deref().unwrap_or("unknown");
         if text.is_empty() {
             eprintln!(
-                "[VisionVideo] Respons grid frame kosong dari {model} (finish={:?}, prompt_tokens={}).",
-                res.finish_reason, res.prompt_tokens
+                "[VisionVideo] Respons grid frame kosong dari {model} (finish={finish}, prompt_tokens={}).",
+                res.prompt_tokens
             );
             None
         } else {
+            if finish == "length" {
+                eprintln!(
+                    "[VisionVideo] Peringatan: deskripsi grid frame terpotong oleh batas max_tokens ({VIDEO_MAX_TOKENS})."
+                );
+            }
             Some(text)
         }
     }
@@ -341,95 +354,121 @@ impl VideoVisionManager {
         if bytes.len() > max_bytes {
             return None;
         }
+        extract_frame_grid_from_bytes(&bytes).await
+    }
+}
 
-        let tmp_dir = make_temp_dir("ditos-vid")?;
-        let input_path = tmp_dir.join("input.mp4");
-        if tokio::fs::write(&input_path, &bytes).await.is_err() {
-            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-            return None;
+pub(crate) async fn extract_frame_grid_from_bytes(bytes: &[u8]) -> Option<FrameGrid> {
+    let tmp_dir = make_temp_dir("ditos-vid")?;
+    let input_path = tmp_dir.join("input.mp4");
+    if tokio::fs::write(&input_path, bytes).await.is_err() {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return None;
+    }
+
+    let (duration, _) = probe_media(&input_path).await;
+    let dur_label = duration
+        .map(|d| format!("{d:.1}s"))
+        .unwrap_or_else(|| "unknown".into());
+    println!(
+        "[VisionVideo] Fallback ekstraksi {DEFAULT_FRAME_COUNT} frame (ukuran: {:.2}MB, durasi: {dur_label})...",
+        bytes.len() as f64 / 1_048_576.0
+    );
+    let mut timestamps = Vec::new();
+    if let Some(dur) = duration.filter(|&d| d > 0.5) {
+        for i in 0..DEFAULT_FRAME_COUNT {
+            let t = dur * ((i + 1) as f64 / (DEFAULT_FRAME_COUNT + 1) as f64);
+            timestamps.push(t.clamp(0.0, (dur - 0.1).max(0.0)));
         }
+    } else {
+        timestamps.push(0.0);
+    }
 
-        let (duration, _) = probe_media(&input_path).await;
-        let dur_label = duration
-            .map(|d| format!("{d:.1}s"))
-            .unwrap_or_else(|| "unknown".into());
-        println!(
-            "[VisionVideo] Fallback ekstraksi {DEFAULT_FRAME_COUNT} frame (ukuran: {:.2}MB, durasi: {dur_label})...",
-            bytes.len() as f64 / 1_048_576.0
-        );
-        let mut timestamps = Vec::new();
-        if let Some(dur) = duration.filter(|&d| d > 0.5) {
-            for i in 0..DEFAULT_FRAME_COUNT {
-                let t = dur * ((i + 1) as f64 / (DEFAULT_FRAME_COUNT + 1) as f64);
-                timestamps.push(t.clamp(0.0, (dur - 0.1).max(0.0)));
-            }
-        } else {
-            timestamps.push(0.0);
-        }
-
-        let ffmpeg = ffmpeg_bin();
-        let mut frame_bytes = Vec::new();
-        for (i, ts) in timestamps.iter().enumerate() {
-            let out_path = tmp_dir.join(format!("frame-{i}.jpg"));
-            let status = run_ffmpeg(
-                &ffmpeg,
-                &[
-                    "-ss".to_string(),
-                    format!("{ts:.2}"),
-                    "-i".to_string(),
-                    input_path.to_string_lossy().to_string(),
-                    "-frames:v".to_string(),
-                    "1".to_string(),
-                    "-vf".to_string(),
-                    format!("scale={FRAME_MAX_DIM}:-2"),
-                    "-y".to_string(),
-                    out_path.to_string_lossy().to_string(),
-                ],
-                30_000,
-            )
-            .await;
-            if status.is_ok() {
-                if let Ok(buf) = tokio::fs::read(&out_path).await {
-                    if !buf.is_empty() {
-                        frame_bytes.push(buf);
-                    }
+    let ffmpeg = ffmpeg_bin();
+    let mut frame_bytes = Vec::new();
+    for (i, ts) in timestamps.iter().enumerate() {
+        let out_path = tmp_dir.join(format!("frame-{i}.jpg"));
+        let status = run_ffmpeg(
+            &ffmpeg,
+            &[
+                "-ss".to_string(),
+                format!("{ts:.2}"),
+                "-i".to_string(),
+                input_path.to_string_lossy().to_string(),
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-vf".to_string(),
+                format!("scale={FRAME_MAX_DIM}:-2"),
+                "-y".to_string(),
+                out_path.to_string_lossy().to_string(),
+            ],
+            30_000,
+        )
+        .await;
+        if status.is_ok() {
+            if let Ok(buf) = tokio::fs::read(&out_path).await {
+                if !buf.is_empty() {
+                    frame_bytes.push(buf);
                 }
             }
         }
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-
-        if frame_bytes.is_empty() {
-            return None;
-        }
-
-        let grid = tokio::task::spawn_blocking(move || compose_frame_grid(frame_bytes))
-            .await
-            .ok()
-            .flatten();
-        if let Some(ref g) = grid {
-            println!("[VisionVideo] Grid {} frame siap.", g.frames);
-        }
-        grid
     }
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+
+    if frame_bytes.is_empty() {
+        return None;
+    }
+
+    let grid = tokio::task::spawn_blocking(move || compose_frame_grid(frame_bytes))
+        .await
+        .ok()
+        .flatten();
+    if let Some(ref g) = grid {
+        println!("[VisionVideo] Grid {} frame siap.", g.frames);
+    }
+    grid
 }
 
 fn compose_frame_grid(raw_frames: Vec<Vec<u8>>) -> Option<FrameGrid> {
     let mut imgs: Vec<RgbImage> = Vec::new();
     for buf in raw_frames {
         if let Ok(img) = image::load_from_memory(&buf) {
-            let resized = img.resize(FRAME_MAX_DIM, FRAME_MAX_DIM, FilterType::Triangle);
-            imgs.push(resized.to_rgb8());
+            imgs.push(img.to_rgb8());
         }
     }
-    if imgs.is_empty() {
+    compose_rgb_grid(imgs, FRAME_MAX_DIM)
+}
+
+pub(crate) fn compose_rgb_grid(imgs: Vec<RgbImage>, cell_max_dim: u32) -> Option<FrameGrid> {
+    let resized_imgs: Vec<RgbImage> = imgs
+        .into_iter()
+        .map(|img| {
+            if img.width() > cell_max_dim || img.height() > cell_max_dim {
+                image::DynamicImage::ImageRgb8(img)
+                    .resize(cell_max_dim, cell_max_dim, FilterType::Triangle)
+                    .to_rgb8()
+            } else {
+                img
+            }
+        })
+        .collect();
+    if resized_imgs.is_empty() {
         return None;
     }
-    let cell_w = imgs.iter().map(|i| i.width()).max().unwrap_or(FRAME_MAX_DIM);
-    let cell_h = imgs.iter().map(|i| i.height()).max().unwrap_or(FRAME_MAX_DIM);
-    let rows = (imgs.len() as u32).div_ceil(GRID_COLUMNS);
+    let cell_w = resized_imgs
+        .iter()
+        .map(|i| i.width())
+        .max()
+        .unwrap_or(cell_max_dim);
+    let cell_h = resized_imgs
+        .iter()
+        .map(|i| i.height())
+        .max()
+        .unwrap_or(cell_max_dim);
+    let rows = (resized_imgs.len() as u32).div_ceil(GRID_COLUMNS);
     let mut canvas = RgbImage::from_pixel(cell_w * GRID_COLUMNS, cell_h * rows, Rgb([20, 20, 20]));
 
-    for (i, frame) in imgs.iter().enumerate() {
+    for (i, frame) in resized_imgs.iter().enumerate() {
         let ox = ((i as u32) % GRID_COLUMNS) * cell_w;
         let oy = ((i as u32) / GRID_COLUMNS) * cell_h;
         image::imageops::overlay(&mut canvas, frame, ox as i64, oy as i64);
@@ -446,7 +485,7 @@ fn compose_frame_grid(raw_frames: Vec<Vec<u8>>) -> Option<FrameGrid> {
     .ok()?;
     Some(FrameGrid {
         data_url: format!("data:image/jpeg;base64,{}", BASE64.encode(&out)),
-        frames: imgs.len(),
+        frames: resized_imgs.len(),
     })
 }
 
@@ -484,8 +523,11 @@ async fn compress_video(
         let mut args = vec![
             "-i".to_string(),
             input_path.to_string_lossy().to_string(),
-            "-t".to_string(),
-            format!("{effective_dur:.2}"),
+        ];
+        if should_trim_duration(duration, max_duration_s) {
+            args.extend(["-t".to_string(), format!("{max_duration_s:.2}")]);
+        }
+        args.extend([
             "-vf".to_string(),
             format!("scale=w=-2:h={height}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"),
             "-c:v".to_string(),
@@ -498,7 +540,7 @@ async fn compress_video(
             ((bps as f64 * 1.2) as u64).to_string(),
             "-bufsize".to_string(),
             (bps * 2).to_string(),
-        ];
+        ]);
         if has_audio {
             args.extend([
                 "-c:a".to_string(),
@@ -544,6 +586,10 @@ async fn compress_video(
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     best.filter(|b| b.len() <= target_bytes)
         .ok_or_else(|| anyhow::anyhow!("Gagal mengompres video ke target {target_bytes} bytes"))
+}
+
+fn should_trim_duration(duration: Option<f64>, max_duration_s: f64) -> bool {
+    duration.is_none_or(|d| d > max_duration_s)
 }
 
 pub fn ffmpeg_bin() -> String {
@@ -638,5 +684,13 @@ mod tests {
         assert!(looks_like_video_refusal("Maaf, saya tidak bisa memproses video ini."));
         assert!(looks_like_video_refusal("I cannot process video attachments."));
         assert!(!looks_like_video_refusal("Videonya memperlihatkan kucing lompat dari meja."));
+    }
+
+    #[test]
+    fn trim_duration_only_when_missing_or_exceeds_limit() {
+        assert!(!should_trim_duration(Some(16.6), 90.0));
+        assert!(!should_trim_duration(Some(90.0), 90.0));
+        assert!(should_trim_duration(Some(95.0), 90.0));
+        assert!(should_trim_duration(None, 90.0));
     }
 }

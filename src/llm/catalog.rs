@@ -9,6 +9,8 @@ use serde_json::Value;
 use crate::config::{normalize_base_url, read_env, ConfigStore};
 use crate::db::now_ms;
 
+const FAILED_PROVIDER_TTL_MS: i64 = 5 * 60 * 1000;
+
 const FALLBACK_VISION_PATTERNS: &[&str] = &[
     "vision", "-vl", "vl-", "/vl", "_vl", "gemini", "gpt-4o", "gpt-4.5", "gpt-5", "claude-3",
     "claude-sonnet", "claude-opus", "claude-haiku", "pixtral", "llava", "gemma-3", "minicpm-v",
@@ -52,6 +54,7 @@ struct CachedCatalog {
 
 pub struct ModelCatalog {
     cache: DashMap<String, CachedCatalog>,
+    failed_until: DashMap<String, i64>,
     cold_warm_started: AtomicBool,
 }
 
@@ -65,6 +68,7 @@ impl ModelCatalog {
     pub fn new() -> Self {
         Self {
             cache: DashMap::new(),
+            failed_until: DashMap::new(),
             cold_warm_started: AtomicBool::new(false),
         }
     }
@@ -121,7 +125,15 @@ impl ModelCatalog {
                 return Some(cached.by_id.clone());
             }
         }
+        if self
+            .failed_until
+            .get(&provider.base_url)
+            .is_some_and(|u| now_ms() < *u)
+        {
+            return self.cache.get(&provider.base_url).map(|c| c.by_id.clone());
+        }
 
+        let is_initial = !self.cache.contains_key(&provider.base_url);
         let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
         let mut req = http.get(&url).timeout(Duration::from_secs(15));
         if !provider.api_key.is_empty() {
@@ -132,13 +144,16 @@ impl ModelCatalog {
             Ok(res) if res.status().is_success() => {
                 if let Ok(json) = res.json::<Value>().await {
                     if let Some(by_id) = parse_catalog_response(&json, &provider.base_url) {
-                        let video_count = by_id.values().filter(|m| m.video).count();
-                        println!(
-                            "[ModelCatalog] {}: {} model dimuat ({} video-capable)",
-                            provider.label,
-                            by_id.len(),
-                            video_count
-                        );
+                        self.failed_until.remove(&provider.base_url);
+                        if is_initial {
+                            let video_count = by_id.values().filter(|m| m.video).count();
+                            println!(
+                                "[ModelCatalog] {}: {} model dimuat ({} video-capable)",
+                                provider.label,
+                                by_id.len(),
+                                video_count
+                            );
+                        }
                         self.cache.insert(
                             provider.base_url.clone(),
                             CachedCatalog {
@@ -149,11 +164,17 @@ impl ModelCatalog {
                         return Some(by_id);
                     }
                 }
+                self.failed_until
+                    .insert(provider.base_url.clone(), now_ms() + FAILED_PROVIDER_TTL_MS);
             }
             Ok(res) => {
+                self.failed_until
+                    .insert(provider.base_url.clone(), now_ms() + FAILED_PROVIDER_TTL_MS);
                 eprintln!("[ModelCatalog] {} gagal: HTTP {}", provider.label, res.status());
             }
             Err(e) => {
+                self.failed_until
+                    .insert(provider.base_url.clone(), now_ms() + FAILED_PROVIDER_TTL_MS);
                 eprintln!("[ModelCatalog] {} gagal: {e}", provider.label);
             }
         }

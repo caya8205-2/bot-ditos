@@ -10,9 +10,10 @@ use crate::features::helpers::{
     save_to_channel_history, send_long_reply,
 };
 use crate::features::message_context::{
-    build_image_context, build_video_context, collect_image_candidates, filter_channel_history,
-    format_history_lines, get_image_attachments, get_video_attachments, render_image_parts,
-    render_video_parts, resolve_referenced_message, VideoCandidate,
+    build_emoji_context, build_image_context, build_video_context, collect_image_candidates,
+    filter_channel_history, format_history_lines, get_message_image_urls, get_video_attachments,
+    render_image_parts, render_video_parts, resolve_message_with_embeds,
+    resolve_referenced_message, VideoCandidate,
 };
 use crate::llm::prompt_builder::prepare_prompt_messages;
 use crate::llm::thinking::is_thinking_unavoidable;
@@ -27,7 +28,9 @@ pub async fn execute(
     args: &[String],
 ) -> anyhow::Result<()> {
     let prompt = args.join(" ").trim().to_string();
-    let has_media = !get_image_attachments(msg).is_empty() || !get_video_attachments(msg).is_empty();
+    let resolved_msg = resolve_message_with_embeds(ctx, msg).await;
+    let current_img_urls = get_message_image_urls(&resolved_msg);
+    let has_media = !current_img_urls.is_empty() || !get_video_attachments(&resolved_msg).is_empty();
     if prompt.is_empty() && !has_media {
         msg.reply(&ctx.http, "apcb, kalo ngetik yang jelas").await?;
         return Ok(());
@@ -43,7 +46,7 @@ pub async fn execute(
         let is_bot_reply = bot_id == Some(r.author.id);
         let body = if !r.content.trim().is_empty() {
             r.content.trim().to_string()
-        } else if !get_image_attachments(r).is_empty() {
+        } else if !get_message_image_urls(r).is_empty() {
             "[mengirim gambar]".into()
         } else {
             "[pesan kosong]".into()
@@ -76,10 +79,9 @@ pub async fn execute(
         .cloned()
         .collect();
 
-    let current_img_urls: Vec<String> = get_image_attachments(msg).iter().map(|a| a.url.clone()).collect();
-    let ref_img_urls: Vec<String> = referenced
+    let ref_img_urls = referenced
         .as_ref()
-        .map(|r| get_image_attachments(r).iter().map(|a| a.url.clone()).collect())
+        .map(get_message_image_urls)
         .unwrap_or_default();
     let history_mode = state.config.read().unwrap().data.vision.history_images.clone();
 
@@ -93,11 +95,19 @@ pub async fn execute(
         &prompt,
         &history_mode,
         3,
+        None,
     );
     let img_entries = build_image_context(state, &img_cands).await;
     let img_parts = render_image_parts(&img_entries);
+    if !img_entries.is_empty() {
+        let direct_vision = img_entries.iter().any(|e| e.data_url.is_some());
+        println!(
+            "[Chat] Menyertakan {} gambar ke prompt (model: {active_model}, vision: {direct_vision})",
+            img_entries.len()
+        );
+    }
 
-    let mut vid_cands: Vec<VideoCandidate> = get_video_attachments(msg)
+    let mut vid_cands: Vec<VideoCandidate> = get_video_attachments(&resolved_msg)
         .into_iter()
         .map(|a| VideoCandidate {
             url: a.url.clone(),
@@ -116,7 +126,35 @@ pub async fn execute(
     }
     let vid_entries = build_video_context(state, &vid_cands, &active_model).await;
     let vid_parts = render_video_parts(&vid_entries);
+    if !vid_entries.is_empty() {
+        let modes = vid_entries
+            .iter()
+            .map(|v| v.inner.mode)
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "[Chat] Menyertakan {} video (mode: {modes})",
+            vid_entries.len()
+        );
+    }
     let has_direct_video = vid_entries.iter().any(|v| v.inner.mode == "direct");
+
+    let (emoji_lines, emoji_new, emoji_hits) = build_emoji_context(
+        state,
+        &msg.content,
+        referenced
+            .as_ref()
+            .filter(|r| bot_id != Some(r.author.id))
+            .map(|r| r.content.as_str()),
+        &recent,
+    )
+    .await;
+    if !emoji_lines.is_empty() {
+        println!(
+            "[Chat] Menyertakan {} keterangan custom emoji (baru: {emoji_new}, cache: {emoji_hits})",
+            emoji_lines.len()
+        );
+    }
 
     let mut media_descs = Vec::new();
     for e in &img_entries {
@@ -137,6 +175,12 @@ pub async fn execute(
     };
     if !media_descs.is_empty() {
         base_text = format!("{base_text}\n\n[Ada gambar:\n{}]", media_descs.join("\n"));
+    }
+    if !emoji_lines.is_empty() {
+        base_text = format!(
+            "{base_text}\n\n[Keterangan custom emoji di obrolan:\n{}]",
+            emoji_lines.join("\n")
+        );
     }
 
     let member_display = msg
@@ -322,15 +366,31 @@ pub async fn execute(
 
     let emojis = guild_emojis_snapshot(ctx, msg.guild_id);
     let (reaction, clean_text) = extract_reaction_and_clean_reply(&final_reply, &emojis);
+    let mut reacted = false;
     if let Some(r) = reaction {
-        let _ = msg.react(&ctx.http, r).await;
+        match msg.react(&ctx.http, r.clone()).await {
+            Ok(_) => {
+                reacted = true;
+                println!("[Chat] Reacted ke pesan {}: {r}", msg.author.name);
+            }
+            Err(e) => eprintln!("[Chat] Gagal react ({r}): {e}"),
+        }
     }
     if clean_text.is_empty() {
+        if reacted {
+            if !img_cands.is_empty() {
+                state.mark_images_seen(channel_id, img_cands.iter().map(|c| c.url.as_str()));
+            }
+            return Ok(());
+        }
         msg.reply(&ctx.http, "Lagi ngeblank, coba tanya sekali lagi dong")
             .await?;
         return Ok(());
     }
 
+    if !img_cands.is_empty() {
+        state.mark_images_seen(channel_id, img_cands.iter().map(|c| c.url.as_str()));
+    }
     save_to_channel_history(state, channel_id, &clean_text, "Bot Ditos", "assistant", None);
     send_long_reply(ctx, msg, &clean_text).await?;
     Ok(())

@@ -1,10 +1,12 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{json, Value};
 use serenity::all::{Attachment, Context, Message};
 
+use crate::llm::vision::ProcessedImage;
 use crate::state::{AppState, HistoryEntry, ReplyMeta};
 
 pub const MAX_IMAGES_PER_PROMPT: usize = 3;
@@ -73,9 +75,26 @@ impl<V: Clone> BoundedMap<V> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEmojiRef {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+}
+
+impl CustomEmojiRef {
+    pub fn raw_tag(&self) -> String {
+        if self.animated {
+            format!("<a:{}:{}>", self.name, self.id)
+        } else {
+            format!("<:{}:{}>", self.name, self.id)
+        }
+    }
+}
+
 pub struct MediaContextCache {
     descriptions: Mutex<BoundedMap<String>>,
-    processed_images: Mutex<BoundedMap<String>>,
+    processed_images: Mutex<BoundedMap<ProcessedImage>>,
     videos: Mutex<BoundedMap<CachedVideo>>,
 }
 
@@ -129,6 +148,207 @@ pub fn get_video_attachments(msg: &Message) -> Vec<&Attachment> {
     msg.attachments.iter().filter(|a| is_video_attachment(a)).collect()
 }
 
+/// Collect image and GIF URLs from both attachments and embeds (Tenor/Giphy `gifv` and `image`).
+pub fn get_message_image_urls(msg: &Message) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |url: String| {
+        if !url.is_empty() && seen.insert(url.clone()) {
+            urls.push(url);
+        }
+    };
+
+    for att in get_image_attachments(msg) {
+        push(att.url.clone());
+    }
+    for embed in &msg.embeds {
+        match embed.kind.as_deref() {
+            Some("gifv") => {
+                if let Some(ref v) = embed.video {
+                    if !v.url.is_empty() {
+                        push(v.url.clone());
+                        continue;
+                    }
+                    if let Some(ref p) = v.proxy_url {
+                        push(p.clone());
+                        continue;
+                    }
+                }
+                if let Some(ref t) = embed.thumbnail {
+                    push(t.url.clone());
+                }
+            }
+            Some("image") => {
+                if let Some(ref i) = embed.image {
+                    push(i.url.clone());
+                } else if let Some(ref t) = embed.thumbnail {
+                    push(t.url.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    urls
+}
+
+/// Refetch once after a short delay when a Tenor/Giphy/GIF link arrived before Discord populated embeds.
+pub async fn resolve_message_with_embeds(ctx: &Context, msg: &Message) -> Message {
+    if msg.embeds.is_empty() {
+        let lower = msg.content.to_lowercase();
+        let maybe_gif_link = lower.contains("tenor.com")
+            || lower.contains("giphy.com")
+            || lower.contains("klipy.com")
+            || lower.contains(".gif");
+        if maybe_gif_link {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if let Ok(refetched) = msg.channel_id.message(&ctx.http, msg.id).await {
+                return refetched;
+            }
+        }
+    }
+    msg.clone()
+}
+
+pub fn extract_custom_emojis(text: &str) -> Vec<CustomEmojiRef> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"<(a?):([a-zA-Z0-9_]{1,64}):(\d{15,22})>").unwrap());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for caps in re.captures_iter(text) {
+        let id = caps[3].to_string();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        out.push(CustomEmojiRef {
+            animated: &caps[1] == "a",
+            name: caps[2].to_string(),
+            id,
+        });
+    }
+    out
+}
+
+/// Build custom emoji context lines, analyzing uncached emojis from current/reply text once via vision.
+pub async fn build_emoji_context(
+    state: &AppState,
+    current_text: &str,
+    ref_text: Option<&str>,
+    history: &[HistoryEntry],
+) -> (Vec<String>, usize, usize) {
+    const MAX_LEARN_PER_MSG: usize = 5;
+    const MAX_TOTAL_LINES: usize = 6;
+    const EMOJI_PROMPT: &str = "Ini custom emoji/stiker kecil dari Discord. Jelaskan ekspresi, karakter, atau maknanya secara sangat singkat (maksimal 12 kata) dalam bahasa Indonesia.";
+
+    let mut primary = extract_custom_emojis(current_text);
+    if let Some(rt) = ref_text {
+        for e in extract_custom_emojis(rt) {
+            if !primary.iter().any(|x| x.id == e.id) {
+                primary.push(e);
+            }
+        }
+    }
+
+    let mut active_vision: Option<Option<(String, String, String)>> = None;
+    let mut seen_ids = HashSet::new();
+    let mut lines = Vec::new();
+    let mut newly_learned = 0usize;
+    let mut cache_hits = 0usize;
+
+    for emoji in primary.into_iter().take(MAX_LEARN_PER_MSG) {
+        seen_ids.insert(emoji.id.clone());
+        if let Some(desc) = state.db.get_emoji_description(&emoji.id) {
+            cache_hits += 1;
+            lines.push(format!("- {} = {desc}", emoji.raw_tag()));
+            continue;
+        }
+        if active_vision.is_none() {
+            active_vision = Some(state.llm.get_active_vision_provider().await);
+        }
+        let active_provider = active_vision.as_ref().and_then(Option::as_ref);
+        if active_provider.is_none() && !state.vision.is_available() {
+            continue;
+        }
+
+        let png_url = format!("https://cdn.discordapp.com/emojis/{}.png?size=128", emoji.id);
+        let processed = if emoji.animated {
+            let gif_url = format!("https://cdn.discordapp.com/emojis/{}.gif?size=128", emoji.id);
+            match state.vision.fetch_and_process_image(&gif_url, None).await {
+                Ok(p) => Ok(p),
+                Err(_) => state.vision.fetch_and_process_image(&png_url, None).await,
+            }
+        } else {
+            state.vision.fetch_and_process_image(&png_url, None).await
+        };
+        let processed = match processed {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[EmojiCache] Gagal unduh/proses emoji :{}: ({}): {e}",
+                    emoji.name, emoji.id
+                );
+                continue;
+            }
+        };
+
+        // Small 128x128 emojis can use <100 prompt tokens on native-res ViTs.
+        let (desc, source) = if let Some((base_url, api_key, model)) = active_provider {
+            let d = state
+                .vision
+                .describe_processed_with_provider(
+                    &processed,
+                    base_url,
+                    api_key,
+                    model,
+                    Some(EMOJI_PROMPT),
+                    300,
+                    Some(0),
+                )
+                .await;
+            (d, model.as_str())
+        } else {
+            let d = state
+                .vision
+                .describe_processed_with_fallback(&processed, Some(EMOJI_PROMPT), 300, Some(0))
+                .await;
+            (d, "vision-manager")
+        };
+
+        if let Some(d) = desc {
+            let clean = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            state
+                .db
+                .upsert_emoji_description(&emoji.id, &emoji.name, emoji.animated, &clean);
+            println!(
+                "[EmojiCache] Menganalisis emoji baru :{}: ({}) via {source} -> {clean}",
+                emoji.name, emoji.id
+            );
+            newly_learned += 1;
+            lines.push(format!("- {} = {clean}", emoji.raw_tag()));
+        }
+    }
+
+    // History emojis are strictly cache-only (no extra vision API calls).
+    for m in history.iter().rev() {
+        if lines.len() >= MAX_TOTAL_LINES {
+            break;
+        }
+        for emoji in extract_custom_emojis(&m.content) {
+            if lines.len() >= MAX_TOTAL_LINES {
+                break;
+            }
+            if !seen_ids.insert(emoji.id.clone()) {
+                continue;
+            }
+            if let Some(desc) = state.db.get_emoji_description(&emoji.id) {
+                cache_hits += 1;
+                lines.push(format!("- {} = {desc}", emoji.raw_tag()));
+            }
+        }
+    }
+
+    (lines, newly_learned, cache_hits)
+}
+
 pub async fn resolve_referenced_message(ctx: &Context, msg: &Message) -> Option<Message> {
     if let Some(ref m) = msg.referenced_message {
         return Some((**m).clone());
@@ -143,10 +363,7 @@ pub fn build_history_meta(
     msg: &Message,
     referenced: Option<&Message>,
 ) -> (Vec<String>, Vec<String>, Option<ReplyMeta>) {
-    let image_urls: Vec<String> = get_image_attachments(msg)
-        .into_iter()
-        .map(|a| a.url.clone())
-        .collect();
+    let image_urls = get_message_image_urls(msg);
     let video_urls: Vec<String> = get_video_attachments(msg)
         .into_iter()
         .map(|a| a.url.clone())
@@ -169,7 +386,7 @@ pub fn prompt_references_image(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(gambar|gmbr|foto|pic|pict|picture|image|img|screenshot|screen\s?shot|ss|meme|thumbnail|poster|liat|lihat|ngeliat|kelihatan|keliatan|kelihatannya|baca\s+lagi|baca\s+ulang|cek\s+lagi|perhatiin|yang\s+tadi|yg\s+tadi|yang\s+barusan|yg\s+barusan|yang\s+ini|yg\s+ini|yang\s+itu|yg\s+itu|ini\s+apa|itu\s+apa|tulisan|teks\s+di|warna)\b",
+            r"(?i)\b(gambar|gmbr|foto|pic|pict|picture|image|img|gif|animasi|emote|emoji|screenshot|screen\s?shot|ss|meme|thumbnail|poster|liat|lihat|ngeliat|kelihatan|keliatan|kelihatannya|baca\s+lagi|baca\s+ulang|cek\s+lagi|perhatiin|yang\s+tadi|yg\s+tadi|yang\s+barusan|yg\s+barusan|yang\s+ini|yg\s+ini|yang\s+itu|yg\s+itu|ini\s+apa|itu\s+apa|tulisan|teks\s+di|warna)\b",
         )
         .unwrap()
     });
@@ -199,6 +416,7 @@ pub fn collect_image_candidates(
     prompt_text: &str,
     history_mode: &str,
     max_images: usize,
+    seen_history_urls: Option<&HashSet<String>>,
 ) -> Vec<ImageCandidate> {
     let mode = match history_mode.trim().to_lowercase().as_str() {
         "always" => "always",
@@ -245,11 +463,18 @@ pub fn collect_image_candidates(
     }
 
     let remaining = max_images.saturating_sub(candidates.len());
-    if allow_history && remaining > 0 {
+    let include_unseen = mode != "off" && seen_history_urls.is_some();
+    if (allow_history || include_unseen) && remaining > 0 {
         let mut picked_rev: Vec<(String, String, String)> = Vec::new();
         'outer: for m in history.iter().rev() {
             for url in m.image_urls.iter().rev() {
-                if url.is_empty() || !seen.insert(url.clone()) {
+                if url.is_empty() {
+                    continue;
+                }
+                if !allow_history && seen_history_urls.is_some_and(|s| s.contains(url)) {
+                    continue;
+                }
+                if !seen.insert(url.clone()) {
                     continue;
                 }
                 picked_rev.push((
@@ -368,6 +593,9 @@ pub fn filter_channel_history(messages: &[HistoryEntry]) -> Vec<HistoryEntry> {
 }
 
 pub async fn build_image_context(state: &AppState, candidates: &[ImageCandidate]) -> Vec<ImageEntry> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     let active_model = state.llm.get_active_chat_model_info().model;
@@ -381,16 +609,21 @@ pub async fn build_image_context(state: &AppState, candidates: &[ImageCandidate]
         if entries.len() >= MAX_IMAGES_PER_PROMPT || !seen.insert(&cand.url) {
             continue;
         }
-        if let Some(data_url) = state
+        if let Some(cached) = state
             .message_ctx_cache
             .processed_images
             .lock()
             .unwrap()
             .get(&cand.url)
         {
+            let label = if cached.is_animated_grid {
+                format!("{} (GIF animasi, 4 frame urut kiri-atas ke kanan-bawah)", cand.label)
+            } else {
+                cand.label.clone()
+            };
             entries.push(ImageEntry {
-                label: cand.label.clone(),
-                data_url: Some(data_url),
+                label,
+                data_url: Some(cached.data_url),
                 description: None,
             });
             continue;
@@ -413,14 +646,19 @@ pub async fn build_image_context(state: &AppState, candidates: &[ImageCandidate]
         if direct_vision {
             match state.vision.fetch_and_process_image(&cand.url, None).await {
                 Ok(processed) => {
+                    let label = if processed.is_animated_grid {
+                        format!("{} (GIF animasi, 4 frame urut kiri-atas ke kanan-bawah)", cand.label)
+                    } else {
+                        cand.label.clone()
+                    };
                     state
                         .message_ctx_cache
                         .processed_images
                         .lock()
                         .unwrap()
-                        .insert(cand.url.clone(), processed.data_url.clone());
+                        .insert(cand.url.clone(), processed.clone());
                     entries.push(ImageEntry {
-                        label: cand.label.clone(),
+                        label,
                         data_url: Some(processed.data_url),
                         description: None,
                     });
@@ -454,6 +692,9 @@ pub async fn build_video_context(
     candidates: &[VideoCandidate],
     model_name: &str,
 ) -> Vec<VideoEntry> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     let direct_video = state
@@ -654,11 +895,11 @@ mod tests {
         ];
 
         // Keyword mode without image reference skips history images
-        let none = collect_image_candidates("c", &[], None, None, &[], &history, "halo guys", "keyword", 3);
+        let none = collect_image_candidates("c", &[], None, None, &[], &history, "halo guys", "keyword", 3, None);
         assert!(none.is_empty());
 
         // Keyword mode with image reference returns chronological order
-        let with_kw = collect_image_candidates("c", &[], None, None, &[], &history, "liat gambar yg tadi", "keyword", 3);
+        let with_kw = collect_image_candidates("c", &[], None, None, &[], &history, "liat gambar yg tadi", "keyword", 3, None);
         assert_eq!(with_kw.len(), 2);
         assert_eq!(with_kw[0].url, "https://cdn/1.png");
         assert!(with_kw[0].label.contains("#1"));
@@ -666,7 +907,76 @@ mod tests {
         assert!(with_kw[1].label.contains("#2"));
 
         // Off mode always skips history
-        let off = collect_image_candidates("c", &[], None, None, &[], &history, "liat gambar yg tadi", "off", 3);
+        let off = collect_image_candidates("c", &[], None, None, &[], &history, "liat gambar yg tadi", "off", 3, None);
         assert!(off.is_empty());
+    }
+
+    #[test]
+    fn auto_chat_includes_unseen_history_images_once_unless_triggered() {
+        let history = vec![
+            HistoryEntry {
+                role: "user",
+                username: "andi".into(),
+                content: "gambar pertama".into(),
+                image_urls: vec!["https://cdn/1.png".into()],
+                video_urls: vec![],
+                reply_to: None,
+            },
+            HistoryEntry {
+                role: "user",
+                username: "budi".into(),
+                content: "gambar kedua".into(),
+                image_urls: vec!["https://cdn/2.png".into()],
+                video_urls: vec![],
+                reply_to: None,
+            },
+        ];
+
+        let empty_seen = HashSet::new();
+        let first = collect_image_candidates("c", &[], None, None, &[], &history, "wkwk", "keyword", 3, Some(&empty_seen));
+        assert_eq!(first.len(), 2);
+
+        let mut seen_1 = HashSet::new();
+        seen_1.insert("https://cdn/1.png".to_string());
+        let only_unseen = collect_image_candidates("c", &[], None, None, &[], &history, "wkwk", "keyword", 3, Some(&seen_1));
+        assert_eq!(only_unseen.len(), 1);
+        assert_eq!(only_unseen[0].url, "https://cdn/2.png");
+
+        let mut seen_all = seen_1;
+        seen_all.insert("https://cdn/2.png".to_string());
+        let skipped = collect_image_candidates("c", &[], None, None, &[], &history, "wkwk", "keyword", 3, Some(&seen_all));
+        assert!(skipped.is_empty());
+
+        let triggered = collect_image_candidates("c", &[], None, None, &[], &history, "liat gambar yg tadi", "keyword", 3, Some(&seen_all));
+        assert_eq!(triggered.len(), 2);
+
+        let off = collect_image_candidates("c", &[], None, None, &[], &history, "wkwk", "off", 3, Some(&empty_seen));
+        assert!(off.is_empty());
+    }
+
+    #[test]
+    fn extracts_custom_emojis_and_gif_keyword() {
+        let parsed = extract_custom_emojis(
+            "mantap <:hebat:1292785452339957790> <a:joget:1398551165872115712> <:hebat:1292785452339957790> biasa aja",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            CustomEmojiRef {
+                id: "1292785452339957790".into(),
+                name: "hebat".into(),
+                animated: false,
+            }
+        );
+        assert_eq!(
+            parsed[1],
+            CustomEmojiRef {
+                id: "1398551165872115712".into(),
+                name: "joget".into(),
+                animated: true,
+            }
+        );
+        assert!(prompt_references_image("liat gif tadi kocak"));
+        assert!(prompt_references_image("maksud emoji itu apa"));
     }
 }

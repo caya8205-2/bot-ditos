@@ -21,6 +21,7 @@ pub struct CommandMeta {
 pub const COMMANDS: &[CommandMeta] = &[
     // Admin
     CommandMeta { name: "autochat", aliases: &["ac"], description: "Konfigurasi Auto-Chat", help: Some("`on`/`off` · `idle on|off` · `status` · `config`") },
+    CommandMeta { name: "emojicache", aliases: &["ec"], description: "Lihat, hapus, atau edit cache deskripsi custom emoji", help: Some("`list` · `clear [emoji|nama|id|all]` · `set <:nama:id> <deskripsi>`") },
     CommandMeta { name: "model", aliases: &["models", "llmmodel"], description: "Ganti model chat, vision, video, atau fallback tanpa restart", help: Some("`set <target> <model> [--save]` ubah model · `info`/`status` lihat model aktif · tanpa argumen buka selector") },
     CommandMeta { name: "spotauth", aliases: &["spotifyauth", "spotstat", "spotstatus"], description: "Cek status atau inisialisasi otorisasi Spotify Premium (spotstream)", help: None },
     CommandMeta { name: "llmconfig", aliases: &["testkeys", "keystat"], description: "Lihat konfigurasi provider LLM", help: None },
@@ -76,6 +77,7 @@ pub async fn dispatch(
     let res = match cmd_name {
         // Admin
         "autochat" | "ac" => admin::autochat::execute(ctx, state, msg, args).await,
+        "emojicache" | "ec" => admin::emojicache::execute(ctx, state, msg, args).await,
         "model" | "models" | "llmmodel" => admin::model::execute(ctx, state, msg, args).await,
         "spotauth" | "spotifyauth" | "spotstat" | "spotstatus" => {
             admin::spotauth::execute(ctx, state, msg, args).await
